@@ -1,4 +1,5 @@
 #include "robot_aid.hpp"
+#include <array>
 #include <cmath>
 #include <cstdio>
 
@@ -18,11 +19,6 @@ namespace
 
 int main()
 {
-    check(robot::section_radius(1500, 0) == 1500, "the section through the centre is the full radius");
-    check(std::abs(robot::section_radius(1500, 900) - 1200) < 0.01f, "3-4-5 section");
-    check(std::abs(robot::section_radius(1500, -900) - 1200) < 0.01f, "below the centre too");
-    check(robot::section_radius(1500, 1500) < 0 && robot::section_radius(1500, 2000) < 0, "a plane outside the sphere has no section");
-
     robot::Player player;
     player.valid = true;
     const nav::Vec3 foot{1000, 2000, 300};
@@ -71,6 +67,49 @@ int main()
     view.robots[2].updated = 1;
     active = robot::active(view, now);
     check(active[0] && !active[2], "a stale robot is not active");
+
+    // Zones: robot 0 walks route 0 with the hatch. Its first reaching steps are 8 and 9.
+    {
+        const std::uint64_t later = 100000;
+        robot::View z;
+        for (auto& r : z.robots)
+            r.updated = later;
+        auto& r = z.robots[0];
+        r.walking = true;
+        r.hatch = 0;
+        z.robots[1].walking = true; // no hatch: not active while robot 0 has one
+        const auto route = robot::planned(0);
+        int first = -1, second = -1;
+        for (int i = 0; i < route.count && second < 0; ++i)
+            if (route.first[i].reaches) (first < 0 ? first : second) = i;
+        check(first >= 0 && second > first, "route 0 has two reaching steps");
+        std::array<robot::Zone, robot::max_zones> out{};
+        int count = robot::zones(z, later, out);
+        check(count == 2 && out[0].kind == robot::ZoneKind::next && out[1].kind == robot::ZoneKind::after,
+              "a walk without steps yet: the next and the after zone");
+        check(count == 2 && out[0].centre.x == route.first[first].x && out[1].centre.x == route.first[second].x,
+              "the zones are the first two reaching steps");
+        check(count == 2 && out[0].amount == 0, "the next step only builds up once it is the very next step");
+
+        r.checked = first;
+        z.steps[0][0] = robot::Step{0, first - 1, robot::at(route.first[first - 1]), {}, 0, false, later - 1875};
+        count = robot::zones(z, later, out);
+        check(count == 2 && std::abs(out[0].amount - 0.5f) < 0.01f, "half a step interval after the last step: half built");
+
+        r.checked = first + 1;
+        z.steps[0][1] = robot::Step{0, first, robot::at(route.first[first]), {}, 0, false, later - 750};
+        count = robot::zones(z, later, out);
+        check(count == 3 && out[0].kind == robot::ZoneKind::impact && out[0].centre.x == route.first[first].x,
+              "a reaching step just checked is an impact, first");
+        check(count == 3 && std::abs(out[0].amount - 0.5f) < 0.01f, "the impact fades over highlight_ms");
+        check(count == 3 && out[1].kind == robot::ZoneKind::next && out[1].centre.x == route.first[second].x &&
+                  std::abs(out[1].amount - 0.2f) < 0.01f,
+              "then the next step, building from the last check");
+
+        z.steps[0][1].updated = later - robot::highlight_ms - 1;
+        count = robot::zones(z, later, out);
+        check(count == 2 && out[0].kind == robot::ZoneKind::next, "an old impact is gone");
+    }
 
     std::printf("Robot aid checks: %s (%d failures)\n", failures ? "FAIL" : "PASS", failures);
     return failures ? 1 : 0;

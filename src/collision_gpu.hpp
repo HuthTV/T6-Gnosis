@@ -84,6 +84,42 @@ namespace collision_gpu
     bool draw_list(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11RenderTargetView* target, unsigned width, unsigned height,
                    const ImDrawList& list, const float camera_viewport[4], const Occlusion* occlusion = nullptr);
 
+    // Floor paint (Origins robot steps, user request 2026-11-21: the floor itself tinted where a
+    // step tags you). A full-screen pass rebuilds each visible pixel's world point from the scene
+    // depth (same rebuild as the occlusion test) and tints it when it is floor (the surface
+    // normal from the point's screen derivatives points up), lies inside the playable volumes
+    // (clip: a point lift units above the floor inside any hull) and lies within a zone sphere.
+    // The first zone that holds the point gives the fill. Each zone's edge, a band about 1.5
+    // pixels wide where the distance to its centre crosses its radius, is drawn except where an
+    // earlier zone holds the point, so overlapping zones read as one shape with the earlier
+    // zone's edge on top. Sky and the weapon are never painted, nor models (robots, zombies,
+    // props) when the model mask was written this frame (models set). Reach: when nodes are
+    // given, a floor point needs a path node within reach_flat horizontally and at most
+    // reach_rise + 0.3 * that distance above or below it, so ledges and tops no
+    // player can stand on (inside the playable volume but off the walkable floor) stay clear.
+    // Colours are straight RGBA, 0 to 1.
+    struct Paint
+    {
+        static constexpr int max_zones = 8, max_hulls = 128, max_planes = 1024, max_nodes = 512;
+        int zone_count = 0;
+        float zones[max_zones][4]{}; // centre xyz, radius (negative: flat 2D distance, height ignored)
+        float fills[max_zones][4]{}, edges[max_zones][4]{};
+        bool clip = false;
+        float lift = 16;
+        int hull_count = 0, plane_count = 0;
+        float hull_lo[max_hulls][4]{}, hull_hi[max_hulls][4]{}; // bounds, w: first plane, plane count
+        float planes[max_planes][4]{};                          // outward normal xyz, distance
+        bool models = false;
+        int node_count = 0;
+        float reach_flat = 384, reach_rise = 40;
+        float nodes[max_nodes][4]{}; // path node xyz
+    };
+
+    // Draws the paint under everything else (call before draw and draw_list). occlusion gives the
+    // scene depth and camera, camera_viewport the camera viewport in target pixels.
+    bool paint(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11RenderTargetView* target, unsigned width, unsigned height,
+               const Paint& paint, const Occlusion& occlusion, const float camera_viewport[4]);
+
     // The model mask target (R8, width x height, cleared when clear is set), the pixel shader
     // that marks it and the depth state that keeps a replayed draw to its visible pixels.
     struct MaskPass

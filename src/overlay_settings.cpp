@@ -15,11 +15,12 @@ namespace overlay
 {
     Settings settings;
 
-    std::array<QuickBinding, 22> quick{{
+    std::array<QuickBinding, 24> quick{{
         {"Overlay master switch", "key_overlay", &settings.visible},
         {"Stamina bar", "key_stamina_bar", &settings.stamina_bar},
         {"Speedometer", "key_speedometer", &settings.speedometer},
         {"Jump stats", "key_jump_stats", &settings.jump_stats},
+        {"Strafe trainer", "key_strafe_trainer", &settings.strafe_trainer},
         {"Wallhack", "key_wallhack", &settings.wallhack},
         {"Despawn tracker", "key_despawn_tracker", &despawn::ui::settings.enabled},
         {"Spawn points", "key_spawn_points", &settings.spawn_points},
@@ -33,6 +34,7 @@ namespace overlay
         {"Origins wind aid", "key_wind_aid", &settings.wind_aid},
         {"Origins fire aid", "key_fire_aid", &settings.fire_aid},
         {"Origins robot steps", "key_robot_steps", &settings.robot_steps},
+        {"Origins Panzer aid", "key_panzer_aid", &settings.panzer_aid},
         {"Mob blue skull aid", "key_mob_skulls", &settings.mob_skulls},
         {"Mob shock boxes", "key_mob_shock_boxes", &settings.mob_shock_boxes},
         {"Mob Afterlife spawns", "key_mob_afterlife_spawns", &settings.mob_afterlife_spawns},
@@ -70,12 +72,21 @@ namespace overlay
             {"stamina_bar", &settings.stamina_bar},
             {"speedometer", &settings.speedometer},
             {"jump_stats", &settings.jump_stats},
+            {"strafe_trainer", &settings.strafe_trainer},
+            {"strafe_numbers", &settings.strafe_numbers},
             {"wind_aid", &settings.wind_aid},
             {"wind_details", &settings.wind_details},
             {"fire_aid", &settings.fire_aid},
             {"fire_details", &settings.fire_details},
             {"robot_steps", &settings.robot_steps},
             {"robot_details", &settings.robot_details},
+            {"tank_clue", &settings.tank_clue},
+            {"panzer_aid", &settings.panzer_aid},
+            {"panzer_flame", &settings.panzer_flame},
+            {"panzer_claw", &settings.panzer_claw},
+            {"panzer_spots", &settings.panzer_spots},
+            {"panzer_hitboxes", &settings.panzer_hitboxes},
+            {"panzer_locked", &settings.panzer_locked},
             {"mob_skulls", &settings.mob_skulls},
             {"mob_shock_boxes", &settings.mob_shock_boxes},
             {"mob_afterlife_spawns", &settings.mob_afterlife_spawns},
@@ -107,6 +118,7 @@ namespace overlay
         FloatSetting float_settings[] = {
             {"spawn_radius", &settings.spawn_range, 400, 8000},
             {"avogadro_radius", &settings.avogadro_range, 200, 8000},
+            {"panzer_radius", &settings.panzer_range, 200, 8000},
             {"mob_afterlife_radius", &settings.mob_afterlife_range, 300, 8000},
             {"collision_radius", &settings.collision_range, 100, 3000},
             {"collision_opacity", &settings.collision_opacity, 0.2f, 1},

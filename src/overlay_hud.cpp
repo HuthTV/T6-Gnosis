@@ -115,3 +115,222 @@ namespace overlay
         }
     }
 } // namespace overlay
+
+namespace overlay
+{
+    namespace
+    {
+        struct GradeCache
+        {
+            int id = 0, grade = -1;
+            float gain = 0, best_gain = 0;
+            ULONGLONG finished = 0;
+        };
+
+        GradeCache jump_grade, run_up_grade;
+
+        // Screen smoothing of the strip and the live number (render thread only).
+        struct Smooth
+        {
+            bool valid = false, left_keys = false;
+            float best = 0, low = 0, high = 0, axis = 0;
+            int arrow = 0;
+            float wide_low = 0, wide_high = 0;
+        };
+
+        Smooth smooth;
+        float shown_quality = -1;
+
+        void refresh(GradeCache& cache, const movement::GradeJob& job)
+        {
+            if (job.id == cache.id || job.moves.empty()) return;
+            const float start = job.start.speed();
+            const float best = strafe::ideal_speed(job.start, job.moves);
+            cache = {job.id, strafe::grade(start, job.actual, best), job.actual - start, best - start, job.finished};
+        }
+
+        void shadow_text(ImDrawList* list, const char* value, float x, float top, float size, ImU32 color, float scale)
+        {
+            const auto extent = fonts::get(size)->CalcTextSizeA(size, 10000, 0, value);
+            const ImVec2 at(x - extent.x * 0.5f, top);
+            list->AddText(fonts::get(size), size, ImVec2(at.x + scale, at.y + scale), IM_COL32(0, 0, 0, 200), value);
+            list->AddText(fonts::get(size), size, at, color, value);
+        }
+    } // namespace
+
+    // Strafe trainer (prototype 2026-11-25, plan in notes/strafe_trainer.md). The strip shows, for the keys held,
+    // where the crosshair must point: the band is every aim that still gains speed this move, the bright line the
+    // best one, the white tick is the crosshair. Computed from the movement model (strafe_model.hpp) with the
+    // real velocity, keys and usual frame length.
+    void draw_strafe_trainer(float width, float height, const FrameInfo& frame)
+    {
+        const auto t = movement::trainer();
+        const auto now = GetTickCount64();
+        if (!t.valid || now - t.updated > 1000 || !frame.camera_valid || t.input.msec <= 0) return;
+        const auto& cam = frame.camera;
+        const float scale = height / 1080.0f;
+        const float cx = width * 0.5f, y = height * 0.5f + 60.0f * scale;
+        const float camera_yaw = std::atan2(cam.forward.y, cam.forward.x) * strafe::degrees;
+        auto* list = ImGui::GetBackgroundDrawList();
+        const float reach = 230.0f * scale, half = 6.0f * scale;
+        auto to_x = [&](float yaw) {
+            const float d = std::clamp(strafe::wrap(yaw - camera_yaw), -80.0f, 80.0f); // positive = left
+            return std::clamp(cx - width * 0.5f * std::tan(d / strafe::degrees) / cam.tan_x, cx - reach, cx + reach);
+        };
+        const ImU32 green = IM_COL32(64, 217, 115, 255), yellow = IM_COL32(240, 200, 60, 255), red = IM_COL32(235, 80, 70, 255),
+                    grey = IM_COL32(150, 150, 150, 200), orange = IM_COL32(255, 150, 50, 255);
+        auto alpha = [](ImU32 c, int a) { return (c & 0x00FFFFFFu) | (static_cast<ImU32>(a) << 24); };
+        const bool model_ok = t.model_checked < 50 || t.model_exact * 100 >= t.model_checked * 90;
+
+        list->AddRectFilled(ImVec2(cx - reach, y - scale), ImVec2(cx + reach, y + scale), IM_COL32(20, 20, 20, 140));
+        const auto& in = t.input;
+        float off_line = 0;
+        bool have_line = false;
+        const float frame_seconds = std::clamp(ImGui::GetIO().DeltaTime, 0.001f, 0.1f);
+        const float follow = 1.0f - std::exp(-frame_seconds / 0.08f); // smoothing, about 80 ms
+        ImU32 tick = IM_COL32(255, 255, 255, 220);
+        if (in.strafing() && model_ok && t.velocity.speed() > 20)
+        {
+            // The strip uses the smooth (untruncated) aim: the truncated best jumps between whole-number speeds
+            // every move and is unreadable. Truncation shows only as the orange stripes.
+            const auto b = strafe::band(t.velocity, in);
+            const float offset = strafe::key_offset(in);
+            const float best = b.ideal_best - offset, low = b.zone_low - offset, high = b.zone_high - offset;
+            if (!smooth.valid || std::abs(strafe::wrap(best - smooth.best)) > 40 || (offset > 0) != smooth.left_keys)
+                smooth = {true, offset > 0, best, low, high, 0, 0, b.wide_low - offset, b.wide_high - offset};
+            smooth.best += strafe::wrap(best - smooth.best) * follow;
+            smooth.low += strafe::wrap(low - smooth.low) * follow;
+            smooth.high += strafe::wrap(high - smooth.high) * follow;
+            smooth.wide_low += strafe::wrap(b.wide_low - offset - smooth.wide_low) * follow;
+            smooth.wide_high += strafe::wrap(b.wide_high - offset - smooth.wide_high) * follow;
+            const bool axis_now = !in.ground && b.ideal_gains && (!b.gains || strafe::wrap(b.high - b.low) < 0.35f * b.ideal_width);
+            smooth.axis += ((axis_now ? 1.0f : 0.0f) - smooth.axis) * follow * 0.5f;
+
+            off_line = strafe::wrap(camera_yaw - smooth.best); // positive: crosshair left of the best line
+            have_line = true;
+            const float half_width = std::max(0.5f, strafe::wrap(smooth.high - smooth.low) * 0.5f);
+            const float tolerance = std::max(0.6f, half_width * 0.15f);
+            const bool inside = strafe::wrap(camera_yaw - smooth.wide_low) >= 0 && strafe::wrap(smooth.wide_high - camera_yaw) >= 0;
+            const bool in_zone = strafe::wrap(camera_yaw - smooth.low) >= 0 && strafe::wrap(smooth.high - camera_yaw) >= 0;
+            ImU32 state = (in_zone || std::abs(off_line) <= tolerance) ? green : (inside ? yellow : red);
+            if (b.ideal_best_speed - b.baseline < 0.01f) state = grey; // nothing to push: already at the limit
+            tick = state;
+
+            float lx = to_x(smooth.low), hx = to_x(smooth.high);
+            if (lx > hx) std::swap(lx, hx);
+            float wlx = to_x(smooth.wide_low), whx = to_x(smooth.wide_high);
+            if (wlx > whx) std::swap(wlx, whx);
+            list->AddRectFilled(ImVec2(wlx, y - half * 0.6f), ImVec2(whx, y + half * 0.6f), IM_COL32(240, 200, 60, 45), 2 * scale);
+            list->AddRectFilled(ImVec2(lx, y - half), ImVec2(hx, y + half), IM_COL32(64, 217, 115, 85), 2 * scale);
+            if (smooth.axis > 0.6f)
+            {
+                // Orange stripes: near a world axis (or with very short frames) the truncation eats the gain.
+                for (float x = lx; x < hx; x += 6 * scale)
+                    list->AddLine(ImVec2(x, y + half), ImVec2(std::min(x + 6 * scale, hx), y - half), alpha(orange, 200), 1.5f * scale);
+            }
+            const float bx = to_x(smooth.best);
+            list->AddRectFilled(ImVec2(bx - 1.5f * scale, y - half - 5 * scale), ImVec2(bx + 1.5f * scale, y + half + 5 * scale),
+                                IM_COL32(235, 255, 240, 255));
+            // Arrow toward the line with a dead zone (hysteresis), so it does not flip side on small movements.
+            if (!smooth.arrow && !in_zone && std::abs(off_line) > tolerance * 2) smooth.arrow = off_line > 0 ? 1 : -1;
+            if (smooth.arrow && (in_zone || off_line * smooth.arrow < -tolerance)) smooth.arrow = 0;
+            if (smooth.arrow)
+            {
+                const float dir = static_cast<float>(smooth.arrow);
+                const float strength = std::clamp(std::abs(off_line) / 8.0f, 0.35f, 1.0f);
+                const float ax = cx + dir * 22 * scale, ay = y + half + 16 * scale, s = 7 * scale;
+                list->AddTriangleFilled(ImVec2(ax + dir * s, ay), ImVec2(ax - dir * s * 0.6f, ay - s), ImVec2(ax - dir * s * 0.6f, ay + s),
+                                        alpha(state == green ? yellow : state, static_cast<int>(255 * strength)));
+            }
+        }
+        else
+        {
+            smooth.valid = false;
+            smooth.arrow = 0;
+        }
+        // The tick marking the crosshair, coloured by how close it is to the line.
+        list->AddRectFilled(ImVec2(cx - 1.5f * scale, y - half - 3 * scale), ImVec2(cx + 1.5f * scale, y + half + 3 * scale), tick);
+        if (now < t.contact_until)
+        {
+            // Wall glyph: a surface changed the move, the guide is approximate there.
+            for (int i = 0; i < 2; ++i)
+                list->AddRectFilled(ImVec2(cx + reach + (6 + i * 5) * scale, y - half), ImVec2(cx + reach + (8 + i * 5) * scale, y + half),
+                                    IM_COL32(200, 200, 210, 230));
+        }
+        if (t.usual_share < 85) list->AddCircleFilled(ImVec2(cx - reach - 9 * scale, y), 3.5f * scale, IM_COL32(255, 176, 40, 230));
+
+        // Live number: how well the latest move was aimed (0-100 % of the most any aim could add), every move.
+        const float font = 26.0f * scale, note_font = 18.0f * scale;
+        float row = y + half + 26 * scale;
+        char label[96]{};
+        const auto color_for = [&](int value) { return value >= 90 ? green : (value >= 70 ? yellow : red); };
+        if (t.last.strafing() && model_ok && t.before.speed() > 20)
+        {
+            const int quality = strafe::aim_quality(t.before, t.last, strafe::wish_yaw_for_view(t.view_yaw, t.last));
+            // Lightly smoothed (about 0.15 s) so it can be read, it still follows every move.
+            const float k = 1.0f - std::exp(-std::clamp(ImGui::GetIO().DeltaTime, 0.001f, 0.1f) / 0.15f);
+            shown_quality =
+                shown_quality < 0 ? static_cast<float>(quality) : shown_quality + (static_cast<float>(quality) - shown_quality) * k;
+            std::snprintf(label, sizeof(label), "%d%%", static_cast<int>(std::round(shown_quality)));
+            shadow_text(list, label, cx, row, font, color_for(static_cast<int>(std::round(shown_quality))), scale);
+            row += font;
+        }
+        // Per jump (graded on landing) and per takeoff strafe (graded as you leave the ground), labelled, each held for 3 s.
+        refresh(jump_grade, t.jump);
+        refresh(run_up_grade, t.run_up);
+        if (jump_grade.grade >= 0 && now - jump_grade.finished < 3000)
+        {
+            std::snprintf(label, sizeof(label), "jump %d", jump_grade.grade);
+            shadow_text(list, label, cx, row, note_font * 1.15f, color_for(jump_grade.grade), scale);
+            row += note_font * 1.15f;
+        }
+        if (run_up_grade.grade >= 0 && now - run_up_grade.finished < 3000)
+        {
+            std::snprintf(label, sizeof(label), "takeoff %d", run_up_grade.grade);
+            shadow_text(list, label, cx, row, note_font * 1.15f, color_for(run_up_grade.grade), scale);
+            row += note_font * 1.15f;
+        }
+        // Bunny hop: time on the ground between landing and the next jump (one or two frames is best).
+        if (t.bhop.id && now - t.bhop.finished < 3000)
+        {
+            const int frames = t.usual_msec > 0 ? (t.bhop.ground_ms + t.usual_msec - 1) / t.usual_msec : 99;
+            std::snprintf(label, sizeof(label), "bhop %d ms", t.bhop.ground_ms);
+            shadow_text(list, label, cx, row, note_font * 1.15f, frames <= 2 ? green : (frames <= 4 ? yellow : red), scale);
+            row += note_font * 1.15f;
+        }
+        if (settings.strafe_numbers)
+        {
+            const auto line = [&](const char* text) {
+                shadow_text(list, text, cx, row, note_font, IM_COL32(225, 230, 235, 255), scale);
+                row += note_font;
+            };
+            if (have_line)
+            {
+                std::snprintf(label, sizeof(label), "off line %+.1f deg", off_line);
+                line(label);
+            }
+            if (jump_grade.grade >= 0)
+            {
+                std::snprintf(label, sizeof(label), "jump gain %+.0f of %+.0f", jump_grade.gain, jump_grade.best_gain);
+                line(label);
+            }
+            if (run_up_grade.grade >= 0)
+            {
+                std::snprintf(label, sizeof(label), "takeoff gain %+.0f of %+.0f", run_up_grade.gain, run_up_grade.best_gain);
+                line(label);
+            }
+            if (t.model_checked > 0)
+            {
+                std::snprintf(label, sizeof(label), "model %d%% of %d", t.model_exact * 100 / t.model_checked, t.model_checked);
+                line(label);
+            }
+            if (t.bhop.id)
+            {
+                std::snprintf(label, sizeof(label), "bhop kept %.0f of %.0f", t.bhop.takeoff, t.bhop.landing);
+                line(label);
+            }
+            std::snprintf(label, sizeof(label), "frames %d ms %d%%", t.usual_msec, t.usual_share);
+            line(label);
+        }
+    }
+} // namespace overlay

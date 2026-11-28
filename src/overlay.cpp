@@ -375,7 +375,18 @@ namespace overlay
             }
             ImGui::SetCurrentContext(saved_context);
             world_injected = fonts_ready;
-            if (batch.empty() && list.VtxBuffer.empty()) return;
+            // Origins robot steps and tank clue range: floor paint, under the collision and every other
+            // world overlay. The tank range is drawn only while no robot step is (the playable clip is
+            // built for the robot spheres and would cut the tank circles).
+            collision_gpu::Paint paint;
+            if ((settings.robot_steps || settings.tank_clue) && g->map == "maps/mp/zm_tomb.d3dbsp")
+            {
+                if (settings.robot_steps) build_robot_paint(robot::snapshot(), paint);
+                if (paint.zone_count) add_playable_clip(*g, paint);
+                else if (settings.tank_clue) add_tank_paint(tank::snapshot(), paint);
+                paint.models = frame_trace::mask_written();
+            }
+            if (batch.empty() && list.VtxBuffer.empty() && !paint.zone_count) return;
             ID3D11RenderTargetView* old[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
             ID3D11DepthStencilView* old_depth = nullptr;
             context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, old, &old_depth);
@@ -455,6 +466,11 @@ namespace overlay
                     i = trails.erase(i);
                 else
                     ++i;
+            }
+            if (paint.zone_count && scene)
+            {
+                const float port[4] = {batch.viewport_x, batch.viewport_y, batch.viewport_width, batch.viewport_height};
+                collision_gpu::paint(device, context, target, backbuffer_width, backbuffer_height, paint, occlusion, port);
             }
             if (!batch.empty())
             {
@@ -552,8 +568,9 @@ namespace overlay
             backbuffer_width = desc.Width;
             backbuffer_height = desc.Height;
             frame_trace::set_injection(settings.visible && !collision_gpu_failed ? &inject_world : nullptr, buffer);
-            frame_trace::set_model_mask(settings.visible && settings.world_collision && settings.collision_in_frame &&
-                                        !collision_gpu_failed);
+            // The model mask also keeps the robot floor paint off robots, zombies and props.
+            frame_trace::set_model_mask(settings.visible && !collision_gpu_failed &&
+                                        ((settings.world_collision && settings.collision_in_frame) || settings.robot_steps || settings.tank_clue));
             release(buffer);
             if (target && desc.Width && desc.Height)
             {
@@ -603,6 +620,7 @@ namespace overlay
                     draw(background, io.DisplaySize.x, io.DisplaySize.y, frame, !world_done, true);
                     if (world_done) frame.spawn_count = world_spawn_count;
                     draw_movement_hud(io.DisplaySize.x, io.DisplaySize.y);
+                    if (settings.strafe_trainer) draw_strafe_trainer(io.DisplaySize.x, io.DisplaySize.y, frame);
                     despawn::ui::hud(frame.despawn_view, io.DisplaySize.x, io.DisplaySize.y);
                     // Behind the semi-transparent pause menu: fade everything drawn this frame
                     // (the GPU collision batch is faded while it is built).

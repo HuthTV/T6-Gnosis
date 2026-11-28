@@ -127,6 +127,97 @@ namespace collision_gpu
         ID3D11DepthStencilState* mask_depth = nullptr;
         constexpr char mask_source[] = "float4 ps():SV_Target{return float4(1,1,1,1);}";
 
+        // Floor paint (collision_gpu.hpp Paint). One triangle covers the target. Each pixel's world
+        // point is rebuilt like the occlusion test does. Distances and their screen derivatives
+        // are taken before any discard (derivatives need every pixel of the 2x2 quad). The edge
+        // band is fwidth of the distance, capped at 12 pixels' worth of world at that depth so
+        // the jump across a silhouette does not smear an edge along it. The cheap tests run first
+        // (zones, floor, model mask), the playable hulls and path nodes only for what is left.
+        constexpr char paint_source[] =
+            "cbuffer C:register(b0){float4 origin;float4 forward;float4 left;float4 up;float4 lens;float4 port;float4 scale;"
+            " float4 counts;float4 reach;float4 zone[8];float4 fill[8];float4 edge[8];float4 hull_lo[128];float4 hull_hi[128];"
+            " float4 plane[1024];float4 node[512];};"
+            "Texture2D<float> scene:register(t0);Texture2D<float> model_mask:register(t1);"
+            "float4 vs(uint id:SV_VertexID):SV_POSITION{float2 t=float2((id<<1)&2,id&2);return float4(t.x*2-1,1-t.y*2,0,1);}"
+            "float4 ps(float4 pos:SV_POSITION):SV_Target{"
+            " int2 q=int2(pos.xy*scale.xy);float d=scene.Load(int3(q,0));float z=d>1e-7?lens.z/d:1e5;"
+            " float nx=(pos.x-port.x)/port.z*2-1;float ny=1-(pos.y-port.y)/port.w*2;"
+            " float3 p=origin.xyz+forward.xyz*z-left.xyz*(nx*z*lens.x)+up.xyz*(ny*z*lens.y);"
+            " float3 n=cross(ddx(p),ddy(p));float cap=z*lens.x*2/port.z*12;"
+            " float dist[8];float band[8];"
+            " [unroll]for(int k=0;k<8;++k){dist[k]=zone[k].w<0?length(p.xy-zone[k].xy):length(p-zone[k].xyz);band[k]=clamp(fwidth(dist[k]),1e-3,max(cap,1e-3));}"
+            " if(d<=1e-7||z<lens.w)discard;"
+            " float4 o=float4(0,0,0,0);bool filled=false;bool covered=false;int zc=(int)counts.x;"
+            " [unroll]for(int m=0;m<8;++m){if(m<zc){"
+            "  bool held=dist[m]<abs(zone[m].w);"
+            "  if(held&&!filled){o=fill[m];filled=true;}"
+            "  float e=saturate(1.5-abs(dist[m]-abs(zone[m].w))/band[m]);"
+            "  if(!covered&&e>0){float a=edge[m].a*e;float oa=a+o.a*(1-a);"
+            "   o.rgb=oa>0?(edge[m].rgb*a+o.rgb*o.a*(1-a))/oa:o.rgb;o.a=oa;}"
+            "  covered=covered||held;}}"
+            " if(o.a<=0.001)discard;"
+            " float nl=length(n);if(nl<1e-6)discard;n/=nl;if(dot(n,origin.xyz-p)<0)n=-n;if(n.z<0.5)discard;"
+            " if(reach.w>0.5&&model_mask.Load(int3(q,0))>0.5)discard;"
+            " if(counts.z>0.5){float3 s=p+float3(0,0,counts.w);bool inside=false;int hc=(int)counts.y;"
+            "  for(int h=0;h<128;++h){if(h>=hc||inside)break;"
+            "   if(any(s<hull_lo[h].xyz)||any(s>hull_hi[h].xyz))continue;"
+            "   bool all_in=true;int f=(int)hull_lo[h].w;int c=(int)hull_hi[h].w;"
+            "   for(int j=0;j<64;++j){if(j>=c)break;float4 r=plane[f+j];if(dot(r.xyz,s)-r.w>-0.5){all_in=false;break;}}"
+            "   inside=all_in;}"
+            "  if(!inside)discard;}"
+            " int ncount=(int)reach.z;"
+            " if(ncount>0){bool near_node=false;"
+            "  for(int i=0;i<512;++i){if(i>=ncount||near_node)break;float3 v=node[i].xyz-p;float flat=length(v.xy);"
+            "   near_node=flat<reach.x&&abs(v.z)<reach.y+0.3*flat;}"
+            "  if(!near_node)discard;}"
+            " return o;}";
+
+        struct PaintConstants
+        {
+            float origin[4]{}, forward[4]{}, left[4]{}, up[4]{};
+            float lens[4]{};   // tan_x, tan_y, near, weapon distance
+            float port[4]{};   // camera viewport in target pixels
+            float scale[4]{};  // scene texels per target pixel
+            float counts[4]{}; // zones, hulls, clip, lift
+            float reach[4]{};  // flat reach, rise, node count, model mask on
+            float zones[Paint::max_zones][4]{}, fills[Paint::max_zones][4]{}, edges[Paint::max_zones][4]{};
+            float hull_lo[Paint::max_hulls][4]{}, hull_hi[Paint::max_hulls][4]{};
+            float planes[Paint::max_planes][4]{};
+            float nodes[Paint::max_nodes][4]{};
+        };
+
+        static_assert(sizeof(PaintConstants) ==
+                      (9 + 3 * Paint::max_zones + 2 * Paint::max_hulls + Paint::max_planes + Paint::max_nodes) * 16);
+        // Created on first use, apart from the collision shaders, so a paint failure leaves them.
+        ID3D11VertexShader* paint_vertex_shader = nullptr;
+        ID3D11PixelShader* paint_pixel_shader = nullptr;
+        ID3D11Buffer* paint_constants = nullptr;
+        bool paint_failed = false;
+
+        bool create_paint(ID3D11Device* device)
+        {
+            ID3DBlob* vs = nullptr;
+            ID3DBlob* ps = nullptr;
+            bool ok = SUCCEEDED(D3DCompile(paint_source, sizeof(paint_source) - 1, nullptr, nullptr, nullptr, "vs", "vs_4_0", 0, 0, &vs,
+                                           nullptr)) &&
+                      SUCCEEDED(D3DCompile(paint_source, sizeof(paint_source) - 1, nullptr, nullptr, nullptr, "ps", "ps_4_0", 0, 0, &ps,
+                                           nullptr)) &&
+                      SUCCEEDED(device->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &paint_vertex_shader)) &&
+                      SUCCEEDED(device->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &paint_pixel_shader));
+            drop(vs);
+            drop(ps);
+            if (ok)
+            {
+                D3D11_BUFFER_DESC b{};
+                b.ByteWidth = sizeof(PaintConstants);
+                b.Usage = D3D11_USAGE_DYNAMIC;
+                b.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+                b.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+                ok = SUCCEEDED(device->CreateBuffer(&b, nullptr, &paint_constants));
+            }
+            return ok;
+        }
+
         bool create(ID3D11Device* device)
         {
             ID3DBlob* vs = nullptr;
@@ -689,6 +780,77 @@ namespace collision_gpu
         return true;
     }
 
+    bool paint(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11RenderTargetView* target, unsigned width, unsigned height,
+               const Paint& paint, const Occlusion& occlusion, const float camera_viewport[4])
+    {
+        if (!ready(device) || !target || !width || !height || paint.zone_count <= 0 || !occlusion.scene) return false;
+        if (!paint_pixel_shader && !paint_failed) paint_failed = !create_paint(device);
+        if (paint_failed) return false;
+        ID3D11ShaderResourceView* scene = readable_scene(device, context, occlusion.scene);
+        if (!scene) return false;
+        PaintConstants values;
+        for (int i = 0; i < 3; ++i)
+        {
+            values.origin[i] = occlusion.origin[i];
+            values.forward[i] = occlusion.forward[i];
+            values.left[i] = occlusion.left[i];
+            values.up[i] = occlusion.up[i];
+        }
+        values.lens[0] = occlusion.tan_x;
+        values.lens[1] = occlusion.tan_y;
+        values.lens[2] = occlusion.near_plane;
+        values.lens[3] = occlusion.weapon_distance;
+        for (int i = 0; i < 4; ++i)
+            values.port[i] = camera_viewport[i];
+        values.scale[0] = static_cast<float>(scene_desc.Width) / static_cast<float>(width);
+        values.scale[1] = static_cast<float>(scene_desc.Height) / static_cast<float>(height);
+        const int zones = std::min(paint.zone_count, Paint::max_zones);
+        const int hulls = std::clamp(paint.hull_count, 0, Paint::max_hulls);
+        values.counts[0] = static_cast<float>(zones);
+        values.counts[1] = static_cast<float>(hulls);
+        values.counts[2] = paint.clip ? 1.0f : 0.0f;
+        values.counts[3] = paint.lift;
+        values.reach[0] = paint.reach_flat;
+        values.reach[1] = paint.reach_rise;
+        values.reach[2] = static_cast<float>(std::clamp(paint.node_count, 0, Paint::max_nodes));
+        values.reach[3] = paint.models && mask_view ? 1.0f : 0.0f;
+        std::memcpy(values.nodes, paint.nodes, sizeof(values.nodes));
+        std::memcpy(values.zones, paint.zones, sizeof(values.zones));
+        std::memcpy(values.fills, paint.fills, sizeof(values.fills));
+        std::memcpy(values.edges, paint.edges, sizeof(values.edges));
+        std::memcpy(values.hull_lo, paint.hull_lo, sizeof(values.hull_lo));
+        std::memcpy(values.hull_hi, paint.hull_hi, sizeof(values.hull_hi));
+        std::memcpy(values.planes, paint.planes, sizeof(values.planes));
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(context->Map(paint_constants, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return false;
+        std::memcpy(mapped.pData, &values, sizeof(values));
+        context->Unmap(paint_constants, 0);
+        State saved;
+        saved.save(context);
+        context->OMSetRenderTargets(1, &target, nullptr);
+        const D3D11_VIEWPORT viewport{0, 0, static_cast<float>(width), static_cast<float>(height), 0, 1};
+        context->RSSetViewports(1, &viewport);
+        context->RSSetState(raster);
+        context->IASetInputLayout(nullptr);
+        context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        context->VSSetShader(paint_vertex_shader, nullptr, 0);
+        context->PSSetShader(paint_pixel_shader, nullptr, 0);
+        context->GSSetShader(nullptr, nullptr, 0);
+        context->HSSetShader(nullptr, nullptr, 0);
+        context->DSSetShader(nullptr, nullptr, 0);
+        context->PSSetConstantBuffers(0, 1, &paint_constants);
+        ID3D11ShaderResourceView* views[2] = {scene, paint.models ? mask_view : nullptr};
+        context->PSSetShaderResources(0, 2, views);
+        const float factor[4]{};
+        context->OMSetBlendState(alpha_blend, factor, 0xFFFFFFFF);
+        context->OMSetDepthStencilState(depth_off, 0);
+        context->Draw(3, 0);
+        ID3D11ShaderResourceView* none[2]{};
+        context->PSSetShaderResources(0, 2, none);
+        saved.restore(context);
+        return true;
+    }
+
     bool mask_begin(ID3D11Device* device, ID3D11DeviceContext* context, unsigned width, unsigned height, bool clear, MaskPass& out)
     {
         if (!ready(device) || !context || !width || !height) return false;
@@ -738,6 +900,10 @@ namespace collision_gpu
         mask_width = mask_height = 0;
         drop(mask_shader);
         drop(mask_depth);
+        drop(paint_vertex_shader);
+        drop(paint_pixel_shader);
+        drop(paint_constants);
+        paint_failed = false;
         drop(vertex_shader);
         drop(pixel_shader);
         drop(layout);

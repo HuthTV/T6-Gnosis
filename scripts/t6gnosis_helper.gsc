@@ -66,6 +66,37 @@
 #define GNOSIS_AVO_BOLT_SIGHT 2048
 #define GNOSIS_AVO_SWITCHES_ON 4096
 #define GNOSIS_AVO_MAX_SPAWNS 96
+// Origins Panzer aid: flag bits shared with src/panzer_aid.hpp (panzer::Flag), vanilla
+// numbers from _zm_ai_mechz*.gsc (constants there, mirrored in panzer_aid.hpp).
+#define GNOSIS_PZ_MAX 4
+#define GNOSIS_PZ_HELMET 1
+#define GNOSIS_PZ_CAP 2
+#define GNOSIS_PZ_CORE 4
+#define GNOSIS_PZ_FIRING 8
+#define GNOSIS_PZ_MELEE_LOCK 16
+#define GNOSIS_PZ_BUSY 32
+#define GNOSIS_PZ_TRAVERSE 64
+#define GNOSIS_PZ_MUD 128
+#define GNOSIS_PZ_ON_TANK 256
+#define GNOSIS_PZ_CLAW_OUT 512
+#define GNOSIS_PZ_GRABBING 1024
+#define GNOSIS_PZ_GRABBED_YOU 2048
+#define GNOSIS_PZ_JUMP 4096
+#define GNOSIS_PZ_KNOCKED 8192
+#define GNOSIS_PZ_HIDDEN 16384
+#define GNOSIS_PZ_FLAME_ARC 32768
+#define GNOSIS_PZ_FLAME_RANGE 65536
+#define GNOSIS_PZ_FLAME_SIGHT 131072
+#define GNOSIS_PZ_CLAW_ARC 262144
+#define GNOSIS_PZ_CLAW_RANGE 524288
+#define GNOSIS_PZ_CLAW_TRACE 1048576
+#define GNOSIS_PZ_GRABBABLE 2097152
+#define GNOSIS_PZ_CLAW_ZONE 4194304
+#define GNOSIS_PZ_TARGET 8388608
+#define GNOSIS_PZ_TANK_SWEEP 16777216
+#define GNOSIS_PZ_UNLOCK 33554432
+#define GNOSIS_PZ_TRIGGER 67108864
+#define GNOSIS_PZ_CLAW_RETURN 134217728
 
 main() { gnosis_start(); }
 init() { gnosis_start(); }
@@ -92,7 +123,9 @@ gnosis_start()
     level thread gnosis_wind_aid();
     level thread gnosis_fire_aid();
     level thread gnosis_robot_aid();
+    level thread gnosis_tank_aid();
     level thread gnosis_avogadro_aid();
+    level thread gnosis_panzer_aid();
     level thread gnosis_throw_aid();
 }
 
@@ -660,6 +693,52 @@ gnosis_fire_torch_at( torches, point )
         }
     }
     return best;
+}
+
+// Origins tank and the lightning staff clue (zm_tomb_tank tank_drop_powerups). Read-only: field
+// reads. Every 2 s while the tank moves, each powerup drop node within 500 units of it in 2D with
+// a rider zombies may target (get_players_on_tank( 1 ): zombie blood sets ignoreme, so such a
+// rider does not count) sends sam_clue_tank. Publishes the three drop nodes, the tank, whether it
+// moves, and whether the player rides it and counts.
+gnosis_tank_aid()
+{
+    if ( !builtinfunctionexists( "GnosisTank" ) )
+        return;
+    while ( !isdefined( level.script ) )
+        wait 0.05;
+    if ( level.script != "zm_tomb" )
+        return;
+    while ( !isdefined( level.vh_tank ) || !isdefined( level.vh_tank.ent_flag ) || !isdefined( level.vh_tank.ent_flag["tank_moving"] ) )
+        wait 0.5;
+    nodes = [];
+    for ( i = 0; i < 3; i++ )
+    {
+        nodes[i] = getvehiclenode( "tank_powerup_drop_" + ( i + 1 ), "script_noteworthy" );
+        if ( !isdefined( nodes[i] ) )
+            return;
+    }
+    while ( true )
+    {
+        players = getplayers();
+        tank = level.vh_tank;
+        if ( players.size == 1 && isdefined( tank ) )
+        {
+            player = players[0];
+            aboard = 0;
+            counted = 0;
+            if ( isdefined( player.b_already_on_tank ) && player.b_already_on_tank && maps\mp\zombies\_zm_utility::is_player_valid( player ) )
+            {
+                aboard = 1;
+                if ( !( isdefined( player.ignoreme ) && player.ignoreme ) )
+                    counted = 1;
+            }
+            moving = 0;
+            if ( isdefined( tank.ent_flag["tank_moving"] ) && tank.ent_flag["tank_moving"] )
+                moving = 1;
+            invokebuiltin( "GnosisTank", nodes[0].origin, nodes[1].origin, nodes[2].origin, tank.origin, moving, aboard, counted );
+        }
+        wait 0.05;
+    }
 }
 
 // Origins giant robot footsteps (zm_tomb_giant_robot). Read-only: field reads and listeners.
@@ -1854,4 +1933,385 @@ gnosis_throw_explode( grenade, state )
     grenade waittill( "explode", position );
     state.done = 1;
     invokebuiltin( "GnosisThrowFlight", state.id, state.kind, position, 3 );
+}
+
+// Origins Panzer aid (2026-11-28). Mirrors vanilla _zm_ai_mechz's think checks with field
+// reads and the same traces its gates make (bullettracepassed, physicstrace), and
+// publishes his parts and the bone poses the hitbox drawing needs. Up to four Panzers,
+// keyed by entity number. No script randomness and no spawned entities (vanilla's
+// get_zone_from_position spawns one, so the ug_bottom_zone gate uses istouching on him).
+//   GnosisPanzerState( number, state, flags, health, maxhealth, claw_ms, flame_ms, fail_count )
+//   GnosisPanzerParts( number, helmet, helmet_need, cap, cap_need, core, core_need,
+//       explosive_since_grab, explosive_to_cancel, armor )
+//   GnosisPanzerAim( number, origin, angles, target, flame_tag, flame_angles, claw,
+//       trigger_origin, trigger_angles )
+//   GnosisPanzerGoal( number, jump_pos, has_jump, wrist )
+//   GnosisPanzerBones( number, first, origin0, angles0, ... origin3, angles3 )
+//   GnosisPanzerTrigger( mins, maxs )   the flamethrower trigger's extents, at rest
+gnosis_panzer_aid()
+{
+    if ( !builtinfunctionexists( "GnosisPanzerState" ) )
+        return;
+    while ( !isdefined( level.script ) )
+        wait 0.05;
+    if ( level.script != "zm_tomb" )
+        return;
+    tick = 0;
+    while ( true )
+    {
+        players = getplayers();
+        if ( players.size == 1 && isdefined( level.zombie_team ) )
+        {
+            enemies = getaispeciesarray( level.zombie_team, "all" );
+            count = 0;
+            for ( i = 0; i < enemies.size && count < GNOSIS_PZ_MAX; i++ )
+            {
+                if ( isdefined( enemies[i].is_mechz ) && enemies[i].is_mechz && isalive( enemies[i] ) )
+                {
+                    enemies[i] gnosis_panzer_publish( players[0] );
+                    count++;
+                }
+            }
+            if ( tick % 20 == 0 )
+                gnosis_panzer_trigger_shape();
+        }
+        tick = ( tick + 1 ) % 1000;
+        wait 0.05;
+    }
+}
+
+// is_player_valid( player, 1, 1 ): ignoreme counts, last stand does not.
+gnosis_panzer_valid( player )
+{
+    if ( !isdefined( player ) || !isalive( player ) || !isplayer( player ) )
+        return 0;
+    if ( isdefined( player.is_zombie ) && player.is_zombie == 1 )
+        return 0;
+    if ( player.sessionstate == "spectator" || player.sessionstate == "intermission" )
+        return 0;
+    if ( isdefined( player.ignoreme ) && player.ignoreme )
+        return 0;
+    return 1;
+}
+
+// mechz_check_in_arc: flat yaw within 45 degrees of his facing and pitch within 60,
+// from a point right_offset units to his right (26 for the flamethrower, 0 for the claw).
+gnosis_panzer_in_arc( target, right_offset )
+{
+    origin = self.origin + anglestoright( self.angles ) * right_offset;
+    facing = anglestoforward( self.angles );
+    to = target - origin;
+    flat_to = vectornormalize( ( to[0], to[1], 0 ) );
+    flat_facing = vectornormalize( ( facing[0], facing[1], 0 ) );
+    if ( vectordot( flat_facing, flat_to ) < cos( 45 ) )
+        return 0;
+    angles = vectortoangles( to );
+    if ( abs( angleclamp180( angles[0] ) ) > 60 )
+        return 0;
+    return 1;
+}
+
+gnosis_panzer_state_code( state )
+{
+    if ( !isdefined( state ) )
+        return 0;
+    switch ( state )
+    {
+        case "spawning":
+            return 1;
+        case "idle":
+            return 2;
+        case "find_flesh":
+            return 3;
+        case "tracking_tank":
+            return 4;
+        case "flamethrower_attack":
+            return 5;
+        case "grapple_attempt":
+            return 6;
+        case "zombie_think":
+            return 7;
+    }
+    return 0;
+}
+
+gnosis_panzer_publish( player )
+{
+    now = gettime();
+    number = self getentitynumber();
+    flags = 0;
+    if ( isdefined( self.has_helmet ) && self.has_helmet )
+        flags = flags | GNOSIS_PZ_HELMET;
+    if ( isdefined( self.powerplant_covered ) && self.powerplant_covered )
+        flags = flags | GNOSIS_PZ_CAP;
+    if ( isdefined( self.has_powerplant ) && self.has_powerplant )
+        flags = flags | GNOSIS_PZ_CORE;
+    if ( isdefined( self.firing ) && self.firing )
+        flags = flags | GNOSIS_PZ_FIRING;
+    if ( isdefined( self.disable_complex_behaviors ) && self.disable_complex_behaviors )
+        flags = flags | GNOSIS_PZ_MELEE_LOCK;
+    if ( isdefined( self.not_interruptable ) && self.not_interruptable )
+        flags = flags | GNOSIS_PZ_BUSY;
+    if ( isdefined( self.is_traversing ) && self.is_traversing )
+        flags = flags | GNOSIS_PZ_TRAVERSE;
+    if ( isdefined( self.jump_requested ) && self.jump_requested )
+        flags = flags | GNOSIS_PZ_JUMP;
+    if ( isdefined( self.mechz_hit_by_tank ) && self.mechz_hit_by_tank || isdefined( self.robot_stomped ) && self.robot_stomped )
+        flags = flags | GNOSIS_PZ_KNOCKED;
+    if ( isdefined( self.mechz_hidden ) && self.mechz_hidden )
+        flags = flags | GNOSIS_PZ_HIDDEN;
+    if ( isdefined( self.doing_tank_sweep ) && self.doing_tank_sweep )
+        flags = flags | GNOSIS_PZ_TANK_SWEEP;
+    if ( isdefined( self.flamethrower_trigger ) )
+        flags = flags | GNOSIS_PZ_TRIGGER;
+    // The claw grabs only on its way out (claw_grapple's do-while, until the move completes
+    // or it holds someone). Unlinked after that it is closing or reeling in.
+    if ( isdefined( self.m_claw ) && !self.m_claw islinkedto( self ) )
+    {
+        if ( !isdefined( self.e_grabbed ) && !( isdefined( level.flag ) && isdefined( level.flag["mechz_claw_move_complete"] ) && level.flag["mechz_claw_move_complete"] ) )
+            flags = flags | GNOSIS_PZ_CLAW_OUT;
+        else
+            flags = flags | GNOSIS_PZ_CLAW_RETURN;
+    }
+    if ( isdefined( self.e_grabbed ) )
+    {
+        flags = flags | GNOSIS_PZ_GRABBING;
+        if ( self.e_grabbed == player )
+            flags = flags | GNOSIS_PZ_GRABBED_YOU;
+    }
+    if ( isdefined( self.favoriteenemy ) && self.favoriteenemy == player )
+        flags = flags | GNOSIS_PZ_TARGET;
+    valid = gnosis_panzer_valid( player );
+    if ( isdefined( player.is_player_slowed ) && player.is_player_slowed )
+        flags = flags | GNOSIS_PZ_MUD;
+    if ( isdefined( level.vh_tank ) && isdefined( level.vh_tank.e_roof ) && isdefined( level.vh_tank.e_roof_extra ) )
+    {
+        if ( player istouching( level.vh_tank.e_roof ) || player istouching( level.vh_tank.e_roof_extra ) )
+            flags = flags | GNOSIS_PZ_ON_TANK;
+    }
+    // watch_for_player_dist (every 0.5 s): the melee lock clears once the closest valid
+    // player is farther than 256, or 181 while that player is slowed by the mud.
+    dist_sq = distancesquared( self.origin, player.origin );
+    reset_sq = 65536;
+    if ( flags & GNOSIS_PZ_MUD )
+        reset_sq = 32768;
+    if ( !valid || dist_sq > reset_sq )
+        flags = flags | GNOSIS_PZ_UNLOCK;
+    // should_do_flamethrower_attack and should_do_claw_attack, every gate evaluated
+    // against you. Vanilla tests favoriteenemy: you, unless get_favorite_enemy left him
+    // without a target (ignoreme such as zombie blood), which the TARGET bit shows.
+    // The flame's own minimum is 100, but the think tests the melee lock (within 128)
+    // first, so a flame can only start from 128.
+    if ( self gnosis_panzer_in_arc( player.origin, 26 ) )
+        flags = flags | GNOSIS_PZ_FLAME_ARC;
+    if ( dist_sq >= 16384 && dist_sq <= 50000 )
+    {
+        flags = flags | GNOSIS_PZ_FLAME_RANGE;
+        if ( bullettracepassed( self.origin + ( 0, 0, 36 ), player.origin + ( 0, 0, 36 ), 0, undefined ) )
+            flags = flags | GNOSIS_PZ_FLAME_SIGHT;
+    }
+    if ( self gnosis_panzer_in_arc( player.origin, 0 ) )
+        flags = flags | GNOSIS_PZ_CLAW_ARC;
+    if ( dist_sq >= 90000 && dist_sq <= 1000000 )
+    {
+        flags = flags | GNOSIS_PZ_CLAW_RANGE;
+        mask = 8;
+        if ( isdefined( level.physicstracemaskclip ) && isdefined( level.physicstracemaskphysics ) )
+            mask = level.physicstracemaskclip | level.physicstracemaskphysics;
+        trace = physicstrace( self.origin + ( 0, 0, 65 ), player.origin + ( 0, 0, 30 ), ( -15, -15, -20 ), ( 15, 15, 40 ), self, mask );
+        if ( trace["fraction"] == 1 || isdefined( trace["entity"] ) && trace["entity"] == player )
+            flags = flags | GNOSIS_PZ_CLAW_TRACE;
+    }
+    // player_can_be_grabbed: is_dtp is never set in vanilla, so prone does not protect.
+    if ( valid && !( player getstance() == "prone" && isdefined( player.is_dtp ) && player.is_dtp ) )
+        flags = flags | GNOSIS_PZ_GRABBABLE;
+    // get_zone_from_position( origin + 36 ) == "ug_bottom_zone", as a point test against the
+    // zone's volume bounds (vanilla spawns a script_origin for it, the helper must not).
+    zone = undefined;
+    if ( isdefined( level.zones ) )
+        zone = level.zones["ug_bottom_zone"];
+    if ( isdefined( zone ) && isdefined( zone.volumes ) && isdefined( zone.is_enabled ) && zone.is_enabled )
+    {
+        point = self.origin + ( 0, 0, 36 );
+        volumes = zone.volumes;
+        for ( i = 0; i < volumes.size; i++ )
+        {
+            if ( !isdefined( volumes[i] ) )
+                continue;
+            lo = volumes[i] getabsmins();
+            hi = volumes[i] getabsmaxs();
+            if ( point[0] >= lo[0] && point[0] <= hi[0] && point[1] >= lo[1] && point[1] <= hi[1] && point[2] >= lo[2] && point[2] <= hi[2] )
+            {
+                flags = flags | GNOSIS_PZ_CLAW_ZONE;
+                break;
+            }
+        }
+    }
+    claw_ms = 0;
+    if ( isdefined( self.last_claw_time ) )
+        claw_ms = self.last_claw_time + 7000 - now;
+    flame_ms = 0;
+    if ( isdefined( self.last_flamethrower_time ) )
+        flame_ms = self.last_flamethrower_time + 5000 - now;
+    fail_count = 0;
+    if ( isdefined( self.fail_count ) )
+        fail_count = self.fail_count;
+    maxhealth = self.health;
+    if ( isdefined( self.maxhealth ) && self.maxhealth > 0 )
+        maxhealth = self.maxhealth;
+    invokebuiltin( "GnosisPanzerState", number, gnosis_panzer_state_code( self.ai_state ), flags, self.health, maxhealth, claw_ms, flame_ms, fail_count );
+    self gnosis_panzer_parts( number );
+    self gnosis_panzer_aim( number, player );
+    self gnosis_panzer_bones( number );
+}
+
+gnosis_panzer_number( value )
+{
+    if ( isdefined( value ) )
+        return value;
+    return 0;
+}
+
+// armor: bit i set while armor piece i (mechz_armor_info index) is still on, plus the
+// index of the piece that falls next times 64 (6 when none is left).
+gnosis_panzer_parts( number )
+{
+    explosive = -1;
+    if ( isdefined( self.explosive_dmg_taken_on_grab_start ) )
+        explosive = gnosis_panzer_number( self.explosive_dmg_taken ) - self.explosive_dmg_taken_on_grab_start;
+    armor = 0;
+    next_piece = 6;
+    if ( isdefined( self.armor_state ) )
+    {
+        first = gnosis_panzer_number( self.next_armor_piece );
+        for ( i = first; i < self.armor_state.size; i++ )
+        {
+            if ( isdefined( self.armor_state[i].index ) )
+            {
+                armor = armor | ( 1 << self.armor_state[i].index );
+                if ( i == first )
+                    next_piece = self.armor_state[i].index;
+            }
+        }
+    }
+    armor = armor + next_piece * 64;
+    invokebuiltin( "GnosisPanzerParts", number, gnosis_panzer_number( self.helmet_dmg ), gnosis_panzer_number( self.helmet_dmg_for_removal ),
+        gnosis_panzer_number( self.powerplant_cover_dmg ), gnosis_panzer_number( self.powerplant_cover_dmg_for_removal ),
+        gnosis_panzer_number( self.powerplant_dmg ), gnosis_panzer_number( self.powerplant_dmg_for_destroy ),
+        explosive, gnosis_panzer_number( level.mechz_explosive_dmg_to_cancel_claw ), armor );
+}
+
+gnosis_panzer_aim( number, player )
+{
+    flame_tag = self gettagorigin( "tag_flamethrower_FX" );
+    flame_angles = self gettagangles( "tag_flamethrower_FX" );
+    claw = self gettagorigin( "tag_claw" );
+    if ( isdefined( self.m_claw ) )
+        claw = self.m_claw.origin;
+    trigger_origin = ( 0, 0, 0 );
+    trigger_angles = ( 0, 0, 0 );
+    if ( isdefined( self.flamethrower_trigger ) )
+    {
+        trigger_origin = self.flamethrower_trigger.origin;
+        trigger_angles = self.flamethrower_trigger.angles;
+    }
+    target = player.origin;
+    if ( isdefined( self.favoriteenemy ) && isdefined( self.favoriteenemy.origin ) )
+        target = self.favoriteenemy.origin;
+    invokebuiltin( "GnosisPanzerAim", number, self.origin, self.angles, target, flame_tag, flame_angles, claw, trigger_origin, trigger_angles );
+    jump = ( 0, 0, 0 );
+    has_jump = 0;
+    if ( isdefined( self.jump_pos ) && isdefined( self.jump_pos.origin ) )
+    {
+        jump = self.jump_pos.origin;
+        has_jump = 1;
+    }
+    invokebuiltin( "GnosisPanzerGoal", number, jump, has_jump, self gettagorigin( "tag_claw" ) );
+}
+
+// The bones the hitbox drawing boxes, in panzer::Bone order. 20 is the claw model's own
+// tag_claw (the claw flies on its own while it is out).
+gnosis_panzer_bones( number )
+{
+    if ( !isdefined( level.gnosis_panzer_bone_names ) )
+    {
+        names = [];
+        names[0] = "j_mainroot";
+        names[1] = "j_spinelower";
+        names[2] = "j_spine4";
+        names[3] = "j_neck";
+        names[4] = "j_head";
+        names[5] = "j_jaw";
+        names[6] = "j_shoulder_le";
+        names[7] = "j_shoulder_ri";
+        names[8] = "j_elbow_le";
+        names[9] = "j_elbow_ri";
+        names[10] = "j_hip_le";
+        names[11] = "j_hip_ri";
+        names[12] = "j_knee_le";
+        names[13] = "j_knee_ri";
+        names[14] = "j_ankle_le";
+        names[15] = "j_ankle_ri";
+        names[16] = "j_ball_le";
+        names[17] = "j_ball_ri";
+        names[18] = "j_helmet";
+        names[19] = "tag_powersupply";
+        level.gnosis_panzer_bone_names = names;
+    }
+    names = level.gnosis_panzer_bone_names;
+    origins = [];
+    angles = [];
+    for ( i = 0; i < names.size; i++ )
+    {
+        origins[i] = self gettagorigin( names[i] );
+        angles[i] = self gettagangles( names[i] );
+    }
+    if ( isdefined( self.m_claw ) )
+    {
+        origins[20] = self.m_claw gettagorigin( "tag_claw" );
+        angles[20] = self.m_claw gettagangles( "tag_claw" );
+    }
+    else
+    {
+        origins[20] = self gettagorigin( "tag_claw" );
+        angles[20] = self gettagangles( "tag_claw" );
+    }
+    for ( first = 0; first < 21; first += 4 )
+    {
+        o = [];
+        a = [];
+        for ( k = 0; k < 4; k++ )
+        {
+            index = first + k;
+            if ( index > 20 )
+                index = 20;
+            o[k] = origins[index];
+            a[k] = angles[index];
+        }
+        invokebuiltin( "GnosisPanzerBones", number, first, o[0], a[0], o[1], a[1], o[2], a[2], o[3], a[3] );
+    }
+}
+
+// The flamethrower triggers are trigger_multiple brushes (*261 to *264). Their extents
+// are read once from a free one at rest (unlinked, at its map position, unturned), so linked
+// to his tag_flamethrower_FX the same box can be drawn turned with the tag.
+gnosis_panzer_trigger_shape()
+{
+    if ( !isdefined( level.flamethrower_trigger_array ) )
+        return;
+    for ( i = 0; i < level.flamethrower_trigger_array.size; i++ )
+    {
+        trigger = level.flamethrower_trigger_array[i];
+        if ( !isdefined( trigger ) || isdefined( trigger.in_use ) && trigger.in_use )
+            continue;
+        if ( isdefined( trigger.angles ) && ( abs( trigger.angles[0] ) > 0.5 || abs( trigger.angles[1] ) > 0.5 || abs( trigger.angles[2] ) > 0.5 ) )
+            continue;
+        level.gnosis_panzer_trigger_mins = trigger getabsmins() - trigger.origin;
+        level.gnosis_panzer_trigger_maxs = trigger getabsmaxs() - trigger.origin;
+        break;
+    }
+    // Vanilla gives a released trigger its origin back but not its angles, so once all
+    // four were used none is unturned: keep sending the extents first read.
+    if ( isdefined( level.gnosis_panzer_trigger_mins ) )
+        invokebuiltin( "GnosisPanzerTrigger", level.gnosis_panzer_trigger_mins, level.gnosis_panzer_trigger_maxs );
 }

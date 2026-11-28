@@ -1,5 +1,5 @@
 // Map aids: Origins wind and fire puzzles and giant robot footsteps, Mob of the Dead blue skulls, shock boxes and
-// Afterlife spawns, TranZit Avogadro, thrown grenades. Each draws fresh samples its *_aid module received
+// Afterlife spawns, TranZit Avogadro, Origins Panzer, thrown grenades. Each draws fresh samples its *_aid module received
 // from the GSC helper, at render rate.
 #define WIN32_LEAN_AND_MEAN
 #include <Windows.h>
@@ -1031,142 +1031,87 @@ namespace overlay
         }
     }
 
-    // Origins giant robot footsteps (robot_aid.hpp), for the active robot only (robot::active:
-    // the walking robot with the hatch). Every big step still ahead on its route gets an orb
-    // fixed where that step will land: a bright ring where the clue sphere around the foot's stomp
-    // trigger meets the player's height (the game's test is 3D, so standing on the ring is exactly
-    // the limit), under a low faint dome of the sphere above it, nothing below. Green ring: a step there would send the
-    // clue now. The next step is drawn brighter. At each step's check a red shockwave runs out to
-    // the ring and fades. The spots come from the recorded routes (robot_routes.hpp). Steps whose
-    // sphere holds no walkable ground (no path node inside) are never drawn: no player can be
-    // in them. The intro walk has no orbs (at game start no clue can play). A dot marks where the
-    // player stood at each recent check, green when the game sent the clue, red when not. Gold
-    // diamond: the hatch foot, filled while its hatch is open.
-    void draw_robot_world(ImDrawList* list, const nav::Camera& cam, const robot::View& view, float sx, float sy)
+    // Origins giant robot footsteps (robot_aid.hpp), painted on the floor (user request
+    // 2026-11-21: the floor itself tinted where a step tags you, no outlines, markers or text).
+    // robot::zones picks the spheres, collision_gpu::paint tints the visible floor inside each
+    // one within the playable area. The game's test is the 3D distance from the player's origin
+    // (the floor point under the feet) to the stomp trigger, so a tinted floor point is exactly
+    // a spot where standing gets the clue. The next step that can reach a player: amber, its
+    // fill building up toward the impact, with a bright edge. The step after it: a faint fill
+    // and a dim edge. At each impact the step's area flashes red and fades.
+    void build_robot_paint(const robot::View& view, collision_gpu::Paint& paint)
     {
-        const auto now = GetTickCount64();
-        const bool live = robot::fresh(view.player.updated, now, robot::live_ms);
-        const ImU32 white = IM_COL32(225, 225, 235, 255), green = IM_COL32(60, 230, 110, 255), red = IM_COL32(255, 60, 60, 255);
-        auto alpha = [](ImU32 color, int a) { return (color & ~IM_COL32_A_MASK) | (static_cast<ImU32>(a) << IM_COL32_A_SHIFT); };
-        auto segment = [&](nav::Vec3 a, nav::Vec3 b, ImU32 color, float thickness) {
-            auto p = nav::camera_space(cam, a), q = nav::camera_space(cam, b);
-            if (nav::clip_segment(cam, p, q))
-                list->AddLine(screen(nav::project(cam, p), sx, sy), screen(nav::project(cam, q), sx, sy), color, thickness);
+        std::array<robot::Zone, robot::max_zones> zones{};
+        const int count = std::min(robot::zones(view, GetTickCount64(), zones), collision_gpu::Paint::max_zones);
+        auto set = [](float* out, float r, float g, float b, float a) {
+            out[0] = r;
+            out[1] = g;
+            out[2] = b;
+            out[3] = std::clamp(a, 0.0f, 1.0f);
         };
-        // Level circle of radius r at height z around centre.
-        auto circle = [&](nav::Vec3 centre, float r, float z, ImU32 color, float thickness, int segments) {
-            if (r <= 0) return;
-            nav::Vec3 previous{centre.x + r, centre.y, z};
-            for (int s = 1; s <= segments; ++s)
-            {
-                const float a = 6.2831853f * s / segments;
-                const nav::Vec3 next{centre.x + r * std::cos(a), centre.y + r * std::sin(a), z};
-                segment(previous, next, color, thickness);
-                previous = next;
-            }
-        };
-        // The sphere's cross-section at height z.
-        auto section = [&](nav::Vec3 centre, float z, ImU32 color, float thickness, int segments = 96) {
-            circle(centre, robot::section_radius(robot::clue_radius, z - centre.z), z, color, thickness, segments);
-        };
-        // A low dome over the ground ring (user request 2026-11-20: nothing underground, not the
-        // whole sphere): the sphere's surface from the ring's height up robot::dome_height, as
-        // level circles and meridian arcs.
-        auto dome = [&](nav::Vec3 c, float base, ImU32 color, int levels, int meridians) {
-            const float top = std::min(base + robot::dome_height, c.z + robot::clue_radius);
-            if (top <= base) return;
-            for (int k = 1; k <= levels; ++k)
-                section(c, base + (top - base) * k / levels, color, 1.0f, 48);
-            constexpr int arc = 8;
-            for (int m = 0; m < meridians; ++m)
-            {
-                const float yaw = 6.2831853f * m / meridians, cx = std::cos(yaw), cy = std::sin(yaw);
-                auto point = [&](int k) {
-                    const float z = base + (top - base) * k / arc, r = std::max(0.0f, robot::section_radius(robot::clue_radius, z - c.z));
-                    return nav::Vec3{c.x + r * cx, c.y + r * cy, z};
-                };
-                for (int k = 0; k < arc; ++k)
-                    segment(point(k), point(k + 1), color, 1.0f);
-            }
-        };
-        auto at_screen = [&](nav::Vec3 world, ImVec2& out) {
-            const auto at = nav::camera_space(cam, world);
-            if (!nav::point_visible(cam, at)) return false;
-            out = screen(nav::project(cam, at), sx, sy);
-            return true;
-        };
-        auto ring_height = [&](nav::Vec3 c) { return live ? view.player.origin.z : c.z; };
-        auto inside = [&](nav::Vec3 c) { return live && robot::counts(view.player, c); };
-        // One clue orb at a planned step. strong: the next step.
-        auto orb = [&](nav::Vec3 c, bool strong) {
-            const ImU32 color = inside(c) ? green : white;
-            const float z = ring_height(c), thickness = strong ? 2.5f : 1.5f;
-            dome(c, z, alpha(color, strong ? 60 : 30), strong ? 3 : 2, strong ? 24 : 12);
-            section(c, z, IM_COL32(0, 0, 0, strong ? 120 : 70), thickness + 2);
-            section(c, z, alpha(color, strong ? 220 : 120), thickness);
-            if (std::abs(z - c.z) > 8) segment(c, nav::Vec3{c.x, c.y, z}, alpha(color, strong ? 160 : 80), 1.0f);
-            ImVec2 p;
-            if (!at_screen(c, p)) return;
-            list->AddCircleFilled(p, strong ? 6.0f : 4.0f, IM_COL32(0, 0, 0, 200));
-            list->AddCircleFilled(p, strong ? 4.5f : 3.0f, alpha(color, strong ? 255 : 170));
-        };
-        // The red shockwave of a step at its check: a thick ring runs out to the sphere's edge at
-        // the player's height in the first 0.35 s, then the ring and the sphere fade out.
-        auto shockwave = [&](nav::Vec3 c, std::uint64_t updated) {
-            const float t = static_cast<float>(now - updated) / static_cast<float>(robot::highlight_ms);
-            const float edge = robot::section_radius(robot::clue_radius, ring_height(c) - c.z);
-            const float grow = std::min(1.0f, static_cast<float>(now - updated) / 350.0f);
-            const int a = static_cast<int>(255 * (1 - t));
-            const float z = ring_height(c);
-            dome(c, z, alpha(red, a / 3), 3, 24);
-            if (edge <= 0) return;
-            const float r = edge * (1 - (1 - grow) * (1 - grow));
-            circle(c, r, z, IM_COL32(0, 0, 0, a * 2 / 3), 7.0f, 96);
-            circle(c, r, z, alpha(red, a), 5.0f, 96);
-        };
-
-        const auto active = robot::active(view, now);
-        for (int id = 0; id < robot::robot_count; ++id)
+        paint.zone_count = count;
+        for (int i = 0; i < count; ++i)
         {
-            if (!active[static_cast<std::size_t>(id)]) continue;
-            const auto& r = view.robots[static_cast<std::size_t>(id)];
-            const auto steps = robot::planned(r.route);
-            bool next = true;
-            for (int i = r.checked; i < steps.count; ++i)
+            const auto& z = zones[static_cast<std::size_t>(i)];
+            paint.zones[i][0] = z.centre.x;
+            paint.zones[i][1] = z.centre.y;
+            paint.zones[i][2] = z.centre.z;
+            paint.zones[i][3] = robot::clue_radius;
+            switch (z.kind)
             {
-                if (!steps.first[i].reaches) continue;
-                orb(robot::at(steps.first[i]), next);
-                next = false;
+            case robot::ZoneKind::impact:
+                set(paint.fills[i], 1.0f, 0.18f, 0.12f, 0.45f * z.amount);
+                set(paint.edges[i], 1.0f, 0.25f, 0.2f, 0.95f * z.amount);
+                break;
+            case robot::ZoneKind::next:
+                set(paint.fills[i], 1.0f, 0.72f, 0.2f, 0.1f + 0.22f * z.amount);
+                set(paint.edges[i], 1.0f, 0.8f, 0.3f, 0.95f);
+                break;
+            case robot::ZoneKind::after:
+                set(paint.fills[i], 1.0f, 0.72f, 0.2f, 0.04f);
+                set(paint.edges[i], 1.0f, 0.8f, 0.3f, 0.4f);
+                break;
             }
-            for (int foot = 0; foot < 2; ++foot)
+        }
+    }
+
+    // Origins tank clue range (tank_aid.hpp), painted on the floor like the robot steps: the visible
+    // floor within 500 units of each powerup drop node in 2D (a negative zone radius makes the paint
+    // test the flat distance, as the game's distance2dsquared does). Not clipped to the playable
+    // area: the range is about where the tank's centre is, not where a player can stand. Faint amber
+    // while the tank is outside, brighter amber while it is inside but not sending (stopped, or no
+    // counted rider), green while it is sending the clue.
+    void add_tank_paint(const tank::View& view, collision_gpu::Paint& paint)
+    {
+        if (!tank::fresh(view, GetTickCount64())) return;
+        auto set = [](float* out, float r, float g, float b, float a) {
+            out[0] = r;
+            out[1] = g;
+            out[2] = b;
+            out[3] = a;
+        };
+        for (int i = 0; i < tank::node_count && paint.zone_count < collision_gpu::Paint::max_zones; ++i)
+        {
+            const int z = paint.zone_count++;
+            const auto& n = view.nodes[static_cast<std::size_t>(i)];
+            paint.zones[z][0] = n.x;
+            paint.zones[z][1] = n.y;
+            paint.zones[z][2] = n.z;
+            paint.zones[z][3] = -tank::clue_radius;
+            switch (tank::state(view, i))
             {
-                const auto c = r.feet[static_cast<std::size_t>(foot)];
-                const auto& step = view.steps[static_cast<std::size_t>(id)][static_cast<std::size_t>(foot)];
-                if (robot::fresh(step.updated, now, robot::highlight_ms) && step.route == r.route && step.index < steps.count &&
-                    steps.first[step.index].reaches)
-                    shockwave(step.trigger, step.updated);
-                // The foot itself, where it is now.
-                ImVec2 p;
-                if (!at_screen(c, p)) continue;
-                list->AddCircle(p, 7, IM_COL32(0, 0, 0, 255), 0, 4);
-                list->AddCircle(p, 7, white, 0, 2);
-                if (r.hatch != foot) continue;
-                const ImVec2 top(p.x, p.y - 26), east(p.x + 8, p.y - 18), bottom(p.x, p.y - 10), west(p.x - 8, p.y - 18);
-                const ImU32 gold = IM_COL32(255, 200, 60, 255);
-                list->AddQuad(top, east, bottom, west, IM_COL32(0, 0, 0, 255), 3.0f);
-                if (r.hatch_open)
-                    list->AddQuadFilled(top, east, bottom, west, gold);
-                else
-                    list->AddQuad(top, east, bottom, west, gold, 1.5f);
-            }
-            // Where the player stood at this robot's recent checks.
-            for (const auto& step : view.steps[static_cast<std::size_t>(id)])
-            {
-                if (!robot::fresh(step.updated, now, robot::step_ms)) continue;
-                ImVec2 p;
-                if (!at_screen(step.player, p)) continue;
-                list->AddCircleFilled(p, 5, IM_COL32(0, 0, 0, 230));
-                list->AddCircleFilled(p, 3.5f, alpha(step.notified ? green : red, 230));
+            case tank::State::idle:
+                set(paint.fills[z], 1.0f, 0.72f, 0.2f, 0.1f);
+                set(paint.edges[z], 1.0f, 0.8f, 0.3f, 0.6f);
+                break;
+            case tank::State::held:
+                set(paint.fills[z], 1.0f, 0.72f, 0.2f, 0.22f);
+                set(paint.edges[z], 1.0f, 0.8f, 0.3f, 0.95f);
+                break;
+            case tank::State::sending:
+                set(paint.fills[z], 0.3f, 1.0f, 0.4f, 0.28f);
+                set(paint.edges[z], 0.4f, 1.0f, 0.5f, 0.95f);
+                break;
             }
         }
     }
@@ -1486,5 +1431,382 @@ namespace overlay
             list->AddText(font, font_size, ImVec2(at.x + 1, at.y + 1), IM_COL32(0, 0, 0, 220), lines[i].text.c_str());
             list->AddText(font, font_size, at, tone_color(lines[i].tone), lines[i].text.c_str());
         }
+    }
+
+    namespace
+    {
+        // Origins Panzer aid (panzer_aid.hpp). His body is the native zombie marker with the
+        // helper's entity number. Everything that moves with him is shifted by his live origin
+        // minus the one the helper sampled, so it follows him at render rate.
+        bool panzer_body(const panzer::Panzer& p, const nav::Graph& g, nav::Vec3& origin)
+        {
+            if (p.number < 0) return false;
+            const auto z = zombies::snapshot();
+            if (!z || GetTickCount64() - z->updated > 200 || !z->map || z->map->map != g.map || z->map->base != g.base ||
+                z->map->data != g.data)
+                return false;
+            for (const auto& m : z->markers)
+                if (m.number == p.number) return zombies::still_living(m, origin);
+            return false;
+        }
+
+        ImU32 panzer_tone(panzer::Tone tone)
+        {
+            switch (tone)
+            {
+            case panzer::Tone::title: return IM_COL32(255, 160, 80, 255);
+            case panzer::Tone::good: return IM_COL32(80, 235, 120, 255);
+            case panzer::Tone::warn: return IM_COL32(255, 200, 70, 255);
+            case panzer::Tone::bad: return IM_COL32(255, 95, 95, 255);
+            case panzer::Tone::dim: return IM_COL32(175, 180, 190, 235);
+            default: return IM_COL32(235, 235, 240, 255);
+            }
+        }
+
+        float panzer_distance(const panzer::Panzer& p, std::uint64_t now)
+        {
+            if (!panzer::fresh(p.aim_updated, now, panzer::live_ms)) return -1;
+            const auto d = p.target - p.origin;
+            return std::sqrt(nav::dot(d, d));
+        }
+
+        // Where the sampled pose sits now: his live origin when the marker is found.
+        bool panzer_base(const panzer::Panzer& p, const nav::Graph& g, std::uint64_t now, nav::Vec3& base, nav::Vec3& shift)
+        {
+            if (!panzer::fresh(p.updated, now, panzer::live_ms) || !panzer::fresh(p.aim_updated, now, panzer::live_ms) ||
+                p.has(panzer::hidden))
+                return false;
+            nav::Vec3 live{};
+            if (panzer_body(p, g, live))
+            {
+                const auto d = live - p.origin;
+                // A teleport (spawn, jump) between samples: wait for the next sample.
+                if (nav::dot(d, d) > 120.0f * 120.0f) return false;
+                base = live;
+                shift = d;
+            }
+            else
+            {
+                base = p.origin;
+                shift = {};
+            }
+            return true;
+        }
+    } // namespace
+
+    void draw_panzer_world(ImDrawList* list, const nav::Camera& cam, const nav::Graph& g, const panzer::View& view, float label_size,
+                           float sx, float sy)
+    {
+        if (!settings.panzer_aid) return;
+        const auto now = GetTickCount64();
+        auto segment = [&](nav::Vec3 a, nav::Vec3 b, ImU32 color, float thickness) {
+            auto p = nav::camera_space(cam, a), q = nav::camera_space(cam, b);
+            if (nav::clip_segment(cam, p, q))
+                list->AddLine(screen(nav::project(cam, p), sx, sy), screen(nav::project(cam, q), sx, sy), color, thickness);
+        };
+        auto pixel = [&](nav::Vec3 world, ImVec2& out) {
+            const auto at = nav::camera_space(cam, world);
+            if (!nav::point_visible(cam, at)) return false;
+            out = screen(nav::project(cam, at), sx, sy);
+            return true;
+        };
+        auto label = [&](nav::Vec3 world, ImU32 color, const char* text) {
+            ImVec2 at{};
+            if (!pixel(world, at)) return;
+            list->AddText(fonts::get(label_size), label_size, ImVec2(at.x + 1, at.y + 1), IM_COL32(0, 0, 0, 200), text);
+            list->AddText(fonts::get(label_size), label_size, at, color, text);
+        };
+        auto alpha = [](ImU32 color, int a) {
+            return (color & ~IM_COL32_A_MASK) | (static_cast<ImU32>(std::clamp(a, 0, 255)) << IM_COL32_A_SHIFT);
+        };
+        // A flat circle (or part of one) around centre: samples kept where keep() holds.
+        auto ring = [&](nav::Vec3 centre, float radius, ImU32 color, float thickness, auto keep) {
+            constexpr int steps = 96;
+            nav::Vec3 previous{};
+            bool had = false;
+            for (int k = 0; k <= steps; ++k)
+            {
+                const float a = 6.2831853f * static_cast<float>(k) / steps;
+                const nav::Vec3 point{centre.x + radius * std::cos(a), centre.y + radius * std::sin(a), centre.z};
+                const bool in = keep(point);
+                if (in && had) segment(previous, point, color, thickness);
+                previous = point;
+                had = in;
+            }
+        };
+        auto all = [](nav::Vec3) { return true; };
+        // A wedge of the ring band [inner, outer] around centre: the samples where inside()
+        // holds, filled faintly, outlined, and its two side edges.
+        auto band = [&](nav::Vec3 centre, float inner, float outer, ImU32 color, float thickness, auto inside) {
+            constexpr int steps = 96;
+            for (int k = 0; k < steps; ++k)
+            {
+                const float a0 = 6.2831853f * static_cast<float>(k) / steps, a1 = 6.2831853f * static_cast<float>(k + 1) / steps;
+                const nav::Vec3 i0{centre.x + inner * std::cos(a0), centre.y + inner * std::sin(a0), centre.z};
+                const nav::Vec3 i1{centre.x + inner * std::cos(a1), centre.y + inner * std::sin(a1), centre.z};
+                const nav::Vec3 o0{centre.x + outer * std::cos(a0), centre.y + outer * std::sin(a0), centre.z};
+                const nav::Vec3 o1{centre.x + outer * std::cos(a1), centre.y + outer * std::sin(a1), centre.z};
+                const bool in0 = inside(i0) && inside(o0), in1 = inside(i1) && inside(o1);
+                if (!in0 || !in1) continue;
+                ImVec2 q[4];
+                if (pixel(i0, q[0]) && pixel(o0, q[1]) && pixel(o1, q[2]) && pixel(i1, q[3]))
+                    list->AddConvexPolyFilled(q, 4, alpha(color, ((color >> IM_COL32_A_SHIFT) & 0xFF) / 5));
+            }
+            ring(centre, inner, color, thickness, inside);
+            ring(centre, outer, color, thickness, inside);
+        };
+        // Side edge of a wedge: the ray from 'from' along 'dir' between the circles of radius
+        // inner and outer around centre.
+        auto edge = [&](nav::Vec3 centre, nav::Vec3 from, nav::Vec3 dir, float inner, float outer, ImU32 color, float thickness) {
+            const auto f = from - centre;
+            auto hit = [&](float r) {
+                const float b = f.x * dir.x + f.y * dir.y, c = f.x * f.x + f.y * f.y - r * r, disc = b * b - c;
+                return disc < 0 ? -1.0f : -b + std::sqrt(disc);
+            };
+            const float t0 = std::max(0.0f, hit(inner)), t1 = hit(outer);
+            if (t1 > t0) segment(from + dir * t0, from + dir * t1, color, thickness);
+        };
+        auto box = [&](const std::array<nav::Vec3, 8>& c, ImU32 color, float thickness) {
+            static constexpr unsigned edges[12][2] = {{0, 1}, {2, 3}, {4, 5}, {6, 7}, {0, 2}, {1, 3},
+                                                      {4, 6}, {5, 7}, {0, 4}, {1, 5}, {2, 6}, {3, 7}};
+            for (const auto& e : edges)
+                segment(c[e[0]], c[e[1]], color, thickness);
+        };
+        // A progress ring around a spot: full circle dim, the done share bright.
+        auto progress = [&](ImVec2 at, float radius, float done, ImU32 color) {
+            list->AddCircle(at, radius, IM_COL32(0, 0, 0, 200), 24, 4.5f);
+            list->AddCircle(at, radius, alpha(color, 90), 24, 2.0f);
+            const float share = std::clamp(done, 0.0f, 1.0f);
+            if (share > 0)
+            {
+                list->PathArcTo(at, radius, -1.5707963f, -1.5707963f + 6.2831853f * share, 24);
+                list->PathStroke(color, 0, 2.5f);
+            }
+        };
+        const nav::Vec3 lift{0, 0, 4};
+        for (const auto& p : view.panzers)
+        {
+            nav::Vec3 base{}, shift{};
+            if (!panzer_base(p, g, now, base, shift)) continue;
+            const auto feet = base + lift;
+            const auto yaw = panzer::axes(nav::Vec3{0, p.angles.y, 0});
+            const float half = panzer::arc_yaw * 3.14159265f / 180.0f;
+            auto turned = [&](float angle) {
+                const float c = std::cos(angle), s = std::sin(angle);
+                return nav::Vec3{yaw.forward.x * c - yaw.forward.y * s, yaw.forward.x * s + yaw.forward.y * c, 0};
+            };
+            const bool bones_fresh = std::all_of(p.bones_updated.begin(), p.bones_updated.end(),
+                                                 [&](std::uint64_t t) { return panzer::fresh(t, now, panzer::live_ms); });
+
+            if (settings.panzer_flame)
+            {
+                // Flamethrower band: 128-224 from his origin (vanilla allows 100, but within 128 the melee
+                // lock comes first), the 45 degree arc from 26 to his right.
+                const auto from = feet + yaw.right * panzer::flame_offset;
+                auto inside = [&](nav::Vec3 point) { return panzer::in_arc(feet, p.angles, point, panzer::flame_offset); };
+                const ImU32 color = p.has(panzer::firing)       ? IM_COL32(255, 70, 30, 240)
+                                    : panzer::flame_ready(p)    ? IM_COL32(255, 90, 60, 225)
+                                    : p.has(panzer::melee_lock) ? IM_COL32(190, 190, 200, 110)
+                                    : p.flame_ms > 0            ? IM_COL32(255, 170, 60, 110)
+                                                                : IM_COL32(255, 170, 60, 190);
+                band(feet, panzer::flame_start, panzer::flame_max, color, p.has(panzer::firing) ? 2.5f : 1.6f, inside);
+                for (const float side : {-half, half})
+                    edge(feet, from, turned(side), panzer::flame_start, panzer::flame_max, color, 1.6f);
+                label(feet + yaw.forward * (panzer::flame_max + 8), color, p.has(panzer::firing) ? "FLAME" : "flame 128-224");
+                // The melee lock: inside 128 he goes melee only, and claw and flame come back only
+                // once you are beyond 256 (181 in the mud). That ring shows while it matters.
+                const ImU32 lock = p.has(panzer::melee_lock) ? IM_COL32(255, 90, 90, 220) : IM_COL32(255, 120, 120, 90);
+                ring(feet, panzer::aggro, lock, p.has(panzer::melee_lock) ? 2.0f : 1.0f, all);
+                if (p.has(panzer::melee_lock) || p.has(panzer::mud))
+                {
+                    const ImU32 unlock = p.has(panzer::mud) ? IM_COL32(110, 220, 255, 220) : IM_COL32(255, 200, 70, 200);
+                    const float r = panzer::unlock_radius(p);
+                    ring(feet, r, unlock, 1.8f, [&](nav::Vec3 point) {
+                        // Dashed, so it reads apart from the flame band.
+                        const float a = std::atan2(point.y - feet.y, point.x - feet.x);
+                        return std::fmod(a + 6.2831853f, 0.2617994f) < 0.15f;
+                    });
+                    label(feet - yaw.forward * (r + 6), unlock, p.has(panzer::mud) ? "unlocks beyond 181 (mud)" : "unlocks beyond 256");
+                }
+                // Sight gate: his feet +36 to yours +36, checked when the flame decides.
+                if (p.has(panzer::flame_range) && p.has(panzer::flame_arc) && !p.has(panzer::firing))
+                    segment(base + nav::Vec3{0, 0, panzer::sight_lift}, p.target + nav::Vec3{0, 0, panzer::sight_lift},
+                            p.has(panzer::flame_sight) ? IM_COL32(255, 120, 60, 200) : IM_COL32(150, 150, 160, 160), 1.5f);
+                // The damage volume: the flamethrower trigger linked to tag_flamethrower_FX.
+                if (p.has(panzer::trigger) && view.trigger_updated)
+                {
+                    const auto corners =
+                        panzer::box_corners(p.trigger_origin + shift, p.trigger_angles, view.trigger_mins, view.trigger_maxs);
+                    box(corners, p.has(panzer::firing) ? IM_COL32(255, 80, 30, 235) : IM_COL32(255, 150, 60, 70),
+                        p.has(panzer::firing) ? 2.0f : 1.0f);
+                }
+            }
+
+            if (settings.panzer_claw && p.has(panzer::core))
+            {
+                // Claw band: 300-1000 from his origin within the same 45 degree arc.
+                auto inside = [&](nav::Vec3 point) { return panzer::in_arc(feet, p.angles, point, 0); };
+                const bool out = p.has(panzer::claw_out) || p.has(panzer::claw_return) || p.has(panzer::grabbing);
+                const ImU32 color = out                                                     ? IM_COL32(255, 60, 200, 235)
+                                    : panzer::claw_ready(p)                                 ? IM_COL32(255, 70, 160, 225)
+                                    : p.has(panzer::melee_lock) || p.has(panzer::claw_zone) ? IM_COL32(190, 190, 200, 90)
+                                    : p.claw_ms > 0                                         ? IM_COL32(190, 120, 255, 100)
+                                                                                            : IM_COL32(190, 120, 255, 170);
+                band(feet, panzer::claw_min, panzer::claw_max, color, 1.4f, inside);
+                for (const float side : {-half, half})
+                    edge(feet, feet, turned(side), panzer::claw_min, panzer::claw_max, color, 1.4f);
+                label(feet + yaw.forward * (panzer::claw_max + 10), color, "claw 300-1000");
+                if (p.has(panzer::claw_range) && p.has(panzer::claw_arc) && !out)
+                    segment(base + nav::Vec3{0, 0, panzer::claw_trace_lift}, p.target + nav::Vec3{0, 0, panzer::claw_target_lift},
+                            p.has(panzer::claw_trace) ? IM_COL32(220, 120, 255, 200) : IM_COL32(150, 150, 160, 160), 1.5f);
+                if ((p.has(panzer::claw_out) || p.has(panzer::claw_return)) && panzer::fresh(p.goal_updated, now, panzer::live_ms))
+                    segment(p.wrist + shift, p.claw, IM_COL32(255, 60, 200, 220), 2.0f);
+                if (p.has(panzer::claw_out))
+                {
+                    // Outbound: it grabs whoever has feet +36 within 48 of it.
+                    draw_sphere(list, cam, p.claw, panzer::claw_grab, IM_COL32(255, 60, 200, 255), true, sx, sy);
+                    label(p.claw + nav::Vec3{0, 0, panzer::claw_grab + 6}, IM_COL32(255, 120, 220, 255), "grab 48");
+                }
+            }
+
+            if (settings.panzer_spots && bones_fresh)
+            {
+                auto spot = [&](int bone, ImU32 color, float done, const char* text) {
+                    ImVec2 at{};
+                    const auto world = p.bone_origin[static_cast<std::size_t>(bone)] + shift;
+                    if (!pixel(world, at)) return;
+                    progress(at, 9, done, color);
+                    list->AddCircleFilled(at, 3, color, 10);
+                    list->AddText(fonts::get(label_size), label_size, ImVec2(at.x + 13, at.y - label_size * 0.5f + 1),
+                                  IM_COL32(0, 0, 0, 200), text);
+                    list->AddText(fonts::get(label_size), label_size, ImVec2(at.x + 12, at.y - label_size * 0.5f), color, text);
+                };
+                char text[64]{};
+                const bool parts = panzer::fresh(p.parts_updated, now, panzer::live_ms);
+                if (p.has(panzer::helmet))
+                {
+                    std::snprintf(text, sizeof(text), "faceplate %.0f/%.0f", p.helmet, p.helmet_need);
+                    spot(panzer::faceplate, IM_COL32(255, 220, 60, 255), parts && p.helmet_need > 0 ? p.helmet / p.helmet_need : 0, text);
+                }
+                else
+                    spot(panzer::head, IM_COL32(80, 235, 120, 255), 1, "HEAD: full bullet damage");
+                if (p.has(panzer::cap))
+                {
+                    std::snprintf(text, sizeof(text), "core cap %.0f/%.0f", p.cap_damage, p.cap_need);
+                    spot(panzer::powersupply, IM_COL32(90, 210, 255, 255), parts && p.cap_need > 0 ? p.cap_damage / p.cap_need : 0, text);
+                }
+                else if (p.has(panzer::core))
+                {
+                    std::snprintf(text, sizeof(text), "CORE %.0f/%.0f", p.core_damage, p.core_need);
+                    spot(panzer::powersupply, IM_COL32(80, 255, 140, 255), parts && p.core_need > 0 ? p.core_damage / p.core_need : 0,
+                         text);
+                }
+                if (p.has(panzer::grabbing))
+                {
+                    // Any bullet on his left arm drops whoever he holds (the claw model only once they are pulled in).
+                    const auto shoulder = p.bone_origin[panzer::shoulder_le] + shift, elbow = p.bone_origin[panzer::elbow_le] + shift;
+                    segment(shoulder, elbow, IM_COL32(80, 255, 120, 255), 4.0f);
+                    segment(elbow, p.bone_origin[panzer::claw_model] + (p.has(panzer::claw_out) ? nav::Vec3{} : shift),
+                            IM_COL32(80, 255, 120, 255), 4.0f);
+                    label(elbow + nav::Vec3{0, 0, 10}, IM_COL32(80, 255, 120, 255), "SHOOT THE ARM");
+                }
+            }
+
+            if (settings.panzer_hitboxes && bones_fresh)
+            {
+                for (int b = 0; b < panzer::bone_count; ++b)
+                {
+                    if (b == panzer::faceplate && !p.has(panzer::helmet)) continue;
+                    if (b == panzer::powersupply && !p.has(panzer::core)) continue;
+                    if (b == panzer::claw_model && !p.has(panzer::core) && !p.has(panzer::claw_out)) continue;
+                    const bool flying = b == panzer::claw_model && p.has(panzer::claw_out);
+                    const auto& bb = panzer::boxes[static_cast<std::size_t>(b)];
+                    const auto origin = p.bone_origin[static_cast<std::size_t>(b)] + (flying ? nav::Vec3{} : shift);
+                    ImU32 color = IM_COL32(225, 225, 235, 130);
+                    switch (panzer::zone(b))
+                    {
+                    case panzer::Zone::head:
+                        color = p.has(panzer::helmet) ? IM_COL32(255, 220, 60, 200) : IM_COL32(80, 235, 120, 230);
+                        break;
+                    case panzer::Zone::faceplate: color = IM_COL32(255, 220, 60, 220); break;
+                    case panzer::Zone::core: color = p.has(panzer::cap) ? IM_COL32(90, 210, 255, 230) : IM_COL32(80, 255, 140, 240); break;
+                    case panzer::Zone::claw_arm:
+                        color = p.has(panzer::grabbing) && !flying ? IM_COL32(80, 255, 120, 240) : IM_COL32(210, 150, 255, 160);
+                        break;
+                    default: break;
+                    }
+                    box(panzer::box_corners(origin, p.bone_angles[static_cast<std::size_t>(b)], bb.mins, bb.maxs), color, 1.2f);
+                }
+            }
+
+            if (p.has(panzer::jump) && p.has_jump && panzer::fresh(p.goal_updated, now, panzer::live_ms))
+            {
+                segment(feet, p.jump + lift, IM_COL32(255, 200, 70, 200), 2.0f);
+                ImVec2 at{};
+                if (pixel(p.jump + lift, at))
+                {
+                    list->AddCircle(at, 9, IM_COL32(0, 0, 0, 220), 0, 4.5f);
+                    list->AddCircle(at, 9, IM_COL32(255, 200, 70, 255), 0, 2.0f);
+                }
+                label(p.jump + nav::Vec3{0, 0, 30}, IM_COL32(255, 200, 70, 255), "jump spot");
+            }
+        }
+    }
+
+    // Text part, at Present over the weapon and HUD: describe()'s lines on a plate over each
+    // Panzer's head within panzer_range. When none is shown that way, the nearest one's lines
+    // at the top centre of the screen.
+    void draw_panzer_text(ImDrawList* list, const nav::Camera& cam, const nav::Graph& g, const panzer::View& view, float width,
+                          float height, float sx, float sy)
+    {
+        if (!settings.panzer_aid) return;
+        const auto now = GetTickCount64();
+        const float scale = height / 1080.0f;
+        auto plate = [&](const std::vector<panzer::Line>& lines, bool overhead, ImVec2 head) {
+            const float font_size = std::max(11.0f, (overhead ? 16.0f : 21.0f) * scale), pad = (overhead ? 6.0f : 8.0f) * scale,
+                        line_height = font_size + 3 * scale;
+            auto* font = fonts::get(font_size);
+            float plate_width = 0;
+            for (const auto& l : lines)
+                plate_width = std::max(plate_width, font->CalcTextSizeA(font_size, 10000, 0, l.text.c_str()).x);
+            const float plate_height = line_height * static_cast<float>(lines.size());
+            ImVec2 top = overhead ? ImVec2(head.x - plate_width * 0.5f, head.y - plate_height - pad)
+                                  : ImVec2((width - plate_width) * 0.5f, 10 * scale + pad);
+            top.x = std::clamp(top.x, pad, std::max(pad, width - plate_width - pad));
+            top.y = std::clamp(top.y, pad, std::max(pad, height - plate_height - pad));
+            list->AddRectFilled(ImVec2(top.x - pad, top.y - pad * 0.6f),
+                                ImVec2(top.x + plate_width + pad, top.y + plate_height + pad * 0.4f), IM_COL32(22, 12, 8, 175), 5 * scale);
+            for (std::size_t i = 0; i < lines.size(); ++i)
+            {
+                const ImVec2 at(top.x, top.y + line_height * static_cast<float>(i));
+                list->AddText(font, font_size, ImVec2(at.x + 1, at.y + 1), IM_COL32(0, 0, 0, 220), lines[i].text.c_str());
+                list->AddText(font, font_size, at, panzer_tone(lines[i].tone), lines[i].text.c_str());
+            }
+        };
+        bool shown = false;
+        const panzer::Panzer* nearest = nullptr;
+        float nearest_distance = 0;
+        for (const auto& p : view.panzers)
+        {
+            if (!panzer::fresh(p.updated, now, panzer::live_ms)) continue;
+            const auto lines = panzer::describe(p, panzer_distance(p, now), panzer::fresh(p.parts_updated, now, panzer::live_ms));
+            nav::Vec3 base{}, shift{};
+            const bool placed = panzer_base(p, g, now, base, shift);
+            const auto to = (placed ? base : p.origin) - cam.origin;
+            const float distance = std::sqrt(nav::dot(to, to));
+            if (!nearest || distance < nearest_distance)
+            {
+                nearest = &p;
+                nearest_distance = distance;
+            }
+            if (!placed || settings.panzer_locked || distance > settings.panzer_range) continue;
+            const auto at = nav::camera_space(cam, base + nav::Vec3{0, 0, 110});
+            if (!nav::point_visible(cam, at)) continue;
+            plate(lines, true, screen(nav::project(cam, at), sx, sy));
+            shown = true;
+        }
+        if (!shown && nearest)
+            plate(panzer::describe(*nearest, panzer_distance(*nearest, now), panzer::fresh(nearest->parts_updated, now, panzer::live_ms)),
+                  false, ImVec2());
     }
 } // namespace overlay

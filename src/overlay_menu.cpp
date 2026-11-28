@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdio>
 #include "overlay_shared.hpp"
+#include "movement.hpp"
 #include "version.hpp"
 
 namespace overlay
@@ -152,12 +153,41 @@ namespace overlay
                     tip("Summary line and live numbers.");
                 }
                 ImGui::Checkbox("Robot footstep clue radius", &settings.robot_steps);
-                tip("For the walking robot with the hatch (the wind staff robot): an orb on every big step still ahead on its route, the 1500-unit radius around the foot inside which that step sends Samantha's wind staff clue, when you stand inside it 0.2 s after the impact, alive and outside every robot head. The test is 3D: the bright ring is where the sphere meets your height, the faint dome is its surface just above. Green: you are inside. The next step is brighter. Each impact sends out a red shockwave. Steps whose sphere holds no walkable ground are left out, and the intro walk at game start shows none (no clue can play then).Dots: where you stood at each check, green when the game sent the clue, red when not. Gold diamond: the hatch foot, filled once its hatch is open.");
+                tip("For the walking robot with the hatch (the wind staff robot): the floor is tinted where its next big step tags you. Standing there 0.2 s after that step lands, alive and outside every robot head, sends Samantha's wind staff clue (the game tests 1500 units in 3D from the foot to your feet, so the tint follows trenches, bridges and slopes, and only floor inside the playable area is tinted). Amber: the next step, filling in as it nears, with a bright edge. Faint amber: the step after it. Red flash: a step landing. Steps that cannot reach walkable ground are left out, and the intro walk at game start shows none (no clue can play then). Needs the in-frame drawing (the scene depth).");
                 if (settings.robot_steps)
                 {
                     ImGui::SameLine();
                     ImGui::Checkbox("Details##robot", &settings.robot_details);
                     tip("Distance to the nearest foot, the route's step count and how far the last step landed from its recorded spot, each step's distance and whether the game sent the clue, and the clue's 10 s wait before it checks for zombie blood (the helper's copy of that wait).");
+                }
+                ImGui::Checkbox("Tank clue range", &settings.tank_clue);
+                tip("The floor within 500 units (flat distance, height ignored) of each of the tank's three powerup drop nodes. Every 2 s while the tank moves with its centre inside one of these circles and you ride it, the game sends Samantha's lightning staff clue, which checks for zombie blood 10 s later. A rider in zombie blood does not count (zombie blood makes zombies ignore you, and the tank's check skips ignored riders), so the ride has to come before the blood. Faint amber: the range. Brighter amber: the tank is inside but not sending (stopped, or no counted rider). Green: the tank is sending the clue. Needs the in-frame drawing (the scene depth).");
+            }
+            if (origins && section("Panzer (Origins)"))
+            {
+                ImGui::Checkbox("Panzer aid", &settings.panzer_aid);
+                tip("Over his head (near), else at the top of the screen: what he is doing, health and when the next armor piece falls, the faceplate and power core damage left, the melee lock, and each gate of the flamethrower and the claw (cooldown, range, arc, line of sight) as his next think would test them. He thinks every 0.5 s: you on the tank first, then a requested jump, then the melee lock, then the claw, then the flamethrower, else he walks at you. Solo only.");
+                if (settings.panzer_aid)
+                {
+                    ImGui::Checkbox("Flamethrower##panzer", &settings.panzer_flame);
+                    tip("At his feet: the band where he can start a flame, 128-224 units from him (3D) inside 45 degrees of his facing measured from his flamethrower side (26 units to his right). The game allows 100, but within 128 his melee lock is tested first. Once burning, only leaving the arc or getting beyond 224 stops it. Red: every gate passes and he is targeting you (zombie blood makes him ignore you). Faint: cooldown (5 s from the start of the last flame). The red ring is 128: come that close and he goes melee only, with no flame or claw until you are beyond 256, which is outside his flame range. In the mud that limit is 181 instead (blue dashed ring), inside his flame range, so in the mud he can flame you again as soon as you are beyond 181 (checked every 0.5 s, after the 5 s cooldown). The thin line is his sight check (feet +36 to yours). The box is the flamethrower's damage trigger on his gun, bright while it burns (30 damage, 45 with Jugger-Nog, about twice a second).");
+                    ImGui::SameLine();
+                    ImGui::Checkbox("Claw##panzer", &settings.panzer_claw);
+                    tip("The band where he can fire the claw: 300-1000 units inside 45 degrees of his facing, 7 s cooldown, a clear 30x30x60 box path from his chest to yours, and only while his power core works. On its way out the sphere is the grab range: it catches you when your feet +36 come within 48 units of it, unless you hold the shield out (the shield takes the hit) or he ignores you. Reeling back in, it can no longer grab.");
+                    ImGui::SameLine();
+                    ImGui::Checkbox("Critical spots##panzer", &settings.panzer_spots);
+                    tip("Faceplate (yellow) with the damage it still needs: head and faceplate hits both wear it down. Once it is off, bullets to the head (green) do full damage, ten times body damage. Power core (blue) with its cap's damage, then the exposed core (green): destroying it ends the claw and stuns him for about 4 s (no stun while he is busy, for example knocked down or jumping). Only bullets count on the cap and core: explosives and staffs do at least 50 % wherever they hit (staffs 100 % once the faceplate is off) and wear the faceplate, never the core. Insta-kill: body 100 %, head 2x. While he holds someone, the left arm is marked: any bullet on it drops them (the claw itself counts only once they are pulled in).");
+                    ImGui::Checkbox("Hitboxes##panzer", &settings.panzer_hitboxes);
+                    tip("A box per bone from the model's geometry, following his animation (20 Hz). Approximate: the game's own hit volumes were not read. Yellow: faceplate and head (green once the faceplate is off), blue: power core, purple: claw arm and claw (green while he holds someone), white: body (bullets do 10 %, 15 % with a shotgun).");
+                    ImGui::SameLine();
+                    ImGui::Checkbox("Keep text at top##panzer", &settings.panzer_locked);
+                    tip("Always show his lines at the top of the screen, never over his head.");
+                    if (!settings.panzer_locked)
+                    {
+                        ImGui::SetNextItemWidth(-1);
+                        ImGui::SliderFloat("##panzer_radius", &settings.panzer_range, 200, 8000, "Over his head within %.0f units",
+                                           ImGuiSliderFlags_AlwaysClamp);
+                    }
                 }
             }
             const bool mob_map = frame.graph && frame.graph->map == "maps/mp/zm_prison.d3dbsp";
@@ -198,6 +228,19 @@ namespace overlay
                 ImGui::Checkbox("Speedometer", &settings.speedometer);
                 ImGui::SameLine();
                 ImGui::Checkbox("Jump stats", &settings.jump_stats);
+                ImGui::Checkbox("Strafe trainer", &settings.strafe_trainer);
+                tip("While you strafe (W or S with A or D), a strip under the crosshair. Keep the crosshair on the bright line: the green band is where you still gain speed, red means you are losing it, and an arrow shows which way to turn. The big number under it updates every move: how well that move was aimed, in % of the most any aim could add. \"jump\" (after landing) grades the whole air strafe, \"takeoff\" (as you leave the ground) the ground strafe right before the jump, 0 to 100 of the possible speed gain. \"bhop\": you jumped again within 200 ms of landing without sprinting, with the time you spent on the ground (shorter keeps more speed). Orange stripes: you are moving close to a world axis, angle off it. Amber dot: your frame lengths are mixing (steady frames make the line steadier). Walls and slopes are not modelled yet.");
+                ImGui::SameLine();
+                ImGui::Checkbox("Strafe numbers", &settings.strafe_numbers);
+                tip("Numbers under the strip: angle off the best line, the speed gained in the last jump and takeoff against the best possible, how often the model matched the game, and your frame lengths.");
+                if (settings.strafe_trainer)
+                {
+                    const auto t = movement::trainer();
+                    if (t.model_checked >= 50)
+                        ImGui::Text("Model check: %d %% of %d air moves exact", t.model_exact * 100 / t.model_checked, t.model_checked);
+                    else
+                        ImGui::TextDisabled("Model check: jump around a little to start it");
+                }
             }
 
             if (section("Zombies"))

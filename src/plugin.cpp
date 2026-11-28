@@ -18,7 +18,9 @@
 #include "mob_aid.hpp"
 #include "grenade_aid.hpp"
 #include "robot_aid.hpp"
+#include "tank_aid.hpp"
 #include "avogadro_aid.hpp"
+#include "panzer_aid.hpp"
 #include "world_collision.hpp"
 #include "helper_deploy.hpp"
 #include "version.hpp"
@@ -42,7 +44,9 @@ namespace
         mob::clear();
         grenade::clear();
         robot::clear();
+        tank::clear();
         avogadro::clear();
+        panzer::clear();
         collision::clear();
     }
 
@@ -129,7 +133,9 @@ namespace
             unavailable(mob::startup(api), "[T6 Gnosis] Mob of the Dead aids unavailable on this game build.");
             unavailable(grenade::startup(api), "[T6 Gnosis] Grenade throw aid unavailable on this game build.");
             unavailable(robot::startup(api), "[T6 Gnosis] Origins robot footstep aid unavailable on this game build.");
+            unavailable(tank::startup(api), "[T6 Gnosis] Origins tank clue aid unavailable on this game build.");
             unavailable(avogadro::startup(api), "[T6 Gnosis] TranZit Avogadro aid unavailable on this game build.");
+            unavailable(panzer::startup(api), "[T6 Gnosis] Origins Panzer aid unavailable on this game build.");
             unavailable(despawn::startup(api), "[T6 Gnosis] Despawn tracker unavailable on this game build.");
 
             // A script restart can reuse the same graph allocation: reset what the helper
@@ -141,7 +147,9 @@ namespace
             api->callbacks()->on_scripts_execute(mob::clear);
             api->callbacks()->on_scripts_execute(grenade::clear);
             api->callbacks()->on_scripts_execute(robot::clear);
+            api->callbacks()->on_scripts_execute(tank::clear);
             api->callbacks()->on_scripts_execute(avogadro::clear);
+            api->callbacks()->on_scripts_execute(panzer::clear);
             api->callbacks()->on_scripts_execute(collision::clear);
 
             // Everything below needs the core engine bindings and the renderer hook.

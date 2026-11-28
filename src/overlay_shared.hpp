@@ -25,6 +25,8 @@
 #include "avogadro_aid.hpp"
 #include "grenade_aid.hpp"
 #include "robot_aid.hpp"
+#include "tank_aid.hpp"
+#include "panzer_aid.hpp"
 
 namespace overlay
 {
@@ -39,6 +41,8 @@ namespace overlay
 
         // Movement HUD
         bool stamina_bar = true, speedometer = true, jump_stats = true;
+        // Strafe trainer (prototype 2026-11-25): guide strip under the crosshair and a 0-100 grade per jump.
+        bool strafe_trainer = false, strafe_numbers = false;
 
         // Zombies. The despawn tracker keeps its own options in despawn::ui::settings.
         bool wallhack = false;
@@ -71,7 +75,18 @@ namespace overlay
         // footstep sends Samantha's wind staff clue (off by default: large rings, practice only),
         // and a readout of each step and the clue's wait. No rumble rings (user decision 2026-11-18:
         // only what affects gameplay, more rings were confusing).
-        bool robot_steps = false, robot_details = true;
+        bool robot_steps = false, robot_details = false;
+        // Origins tank: the 500-unit (2D) range around each of the tank's three powerup drop nodes
+        // inside which a moving tank with a counted rider sends Samantha's lightning staff clue
+        // (off by default, practice only).
+        bool tank_clue = false;
+        // Origins Panzer aid (user request 2026-11-28): his state and what he does next over his
+        // head (within panzer_range, else at the top of the screen), the flamethrower and claw
+        // zones at his feet with the melee lock and its mud radius, his critical spots, and
+        // optionally his approximate hitboxes.
+        bool panzer_aid = false, panzer_flame = true, panzer_claw = true, panzer_spots = true, panzer_hitboxes = false,
+             panzer_locked = false;
+        float panzer_range = 1500;
 
         // Mob of the Dead: blue-skull aid, Afterlife shock boxes and Afterlife ghost spawn spots
         // (with mob_afterlife_only, just the spot or spots used now).
@@ -112,7 +127,7 @@ namespace overlay
         int key = 0;
     };
 
-    extern std::array<QuickBinding, 22> quick;
+    extern std::array<QuickBinding, 24> quick;
 
     // T6Gnosis.cfg beside the DLL. load_settings runs on the first frame (it records the
     // defaults for reset_settings), save_settings writes only when something changed.
@@ -188,6 +203,8 @@ namespace overlay
     // overlay_hud.cpp
     void draw_hint(std::uint64_t now, float height);
     void draw_movement_hud(float width, float height);
+    // Strafe trainer strip under the crosshair (needs the camera for the yaw projection).
+    void draw_strafe_trainer(float width, float height, const FrameInfo& frame);
 
     // overlay_world.cpp. world: the in-world drawings (NAV, spawns, triggers, aids, zombie
     // markers), since 2026-10-14 normally drawn by the injection under the weapon and HUD.
@@ -206,10 +223,16 @@ namespace overlay
                    bool details);
     void draw_mob(ImDrawList* list, const nav::Camera& cam, const mob::View& view, float height, float sx, float sy);
     void draw_grenades(ImDrawList* list, const nav::Camera& cam, const grenade::View& view, float sx, float sy);
-    void draw_robot_world(ImDrawList* list, const nav::Camera& cam, const robot::View& view, float sx, float sy);
+    void build_robot_paint(const robot::View& view, collision_gpu::Paint& paint);
+    void add_tank_paint(const tank::View& view, collision_gpu::Paint& paint);
+    void add_playable_clip(const nav::Graph& g, collision_gpu::Paint& paint);
     void draw_robot_text(ImDrawList* list, const robot::View& view, float width, float height);
     void draw_avogadro_world(ImDrawList* list, const nav::Camera& cam, const nav::Graph& g, const avogadro::View& view, float label_size,
                              float sx, float sy);
+    void draw_panzer_world(ImDrawList* list, const nav::Camera& cam, const nav::Graph& g, const panzer::View& view, float label_size,
+                           float sx, float sy);
+    void draw_panzer_text(ImDrawList* list, const nav::Camera& cam, const nav::Graph& g, const panzer::View& view, float width,
+                          float height, float sx, float sy);
     void draw_avogadro_text(ImDrawList* list, const nav::Camera& cam, const nav::Graph& g, const avogadro::View& view, float width,
                             float height, float sx, float sy);
 } // namespace overlay

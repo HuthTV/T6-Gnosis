@@ -113,6 +113,56 @@ namespace overlay
             }
         }
 
+        // The enabled and life player volumes of a trigger snapshot as convex hulls, and a
+        // fingerprint of their corners and roles (FNV-1a).
+        std::uint64_t collect_hulls(const triggers::Snapshot& snapshot, std::vector<area::Hull>& hulls)
+        {
+            hulls.clear();
+            std::uint64_t fingerprint = 1469598103934665603ull;
+            auto mix = [&](std::int64_t value) {
+                for (int i = 0; i < 8; ++i)
+                {
+                    fingerprint ^= static_cast<std::uint64_t>(value >> (i * 8)) & 0xFF;
+                    fingerprint *= 1099511628211ull;
+                }
+            };
+            for (const auto& marker : snapshot.markers)
+            {
+                const auto role = triggers::region(marker.fields);
+                if (role != triggers::Region::enabled_player && role != triggers::Region::life) continue;
+                nav::Vec3 origin{}, angles{};
+                if (!triggers::current_pose(marker, origin, angles)) continue;
+                for (const auto& mesh : marker.meshes)
+                {
+                    std::vector<std::vector<nav::Vec3>> faces;
+                    for (const auto& face : mesh.faces)
+                    {
+                        std::vector<nav::Vec3> points;
+                        for (const auto v : face)
+                        {
+                            const auto p = origin + (marker.shape == "Cylinder" ? v : zombies::rotate(v, angles));
+                            points.push_back(p);
+                            mix(std::lround(p.x * 4));
+                            mix(std::lround(p.y * 4));
+                            mix(std::lround(p.z * 4));
+                        }
+                        faces.push_back(std::move(points));
+                    }
+                    mix(role == triggers::Region::life ? 2 : 1);
+                    area::Hull hull;
+                    if (area::make_hull(std::move(faces), role == triggers::Region::life, hull)) hulls.push_back(std::move(hull));
+                }
+            }
+            return fingerprint;
+        }
+
+        // Hulls for the floor paint's clip, rebuilt when the trigger snapshot is replaced.
+        struct ClipHulls
+        {
+            std::shared_ptr<const triggers::Snapshot> source;
+            std::vector<area::Hull> hulls;
+        } clip_hulls;
+
         // Playable area: the merged surface of every enabled and life volume on the map
         // (playable_area.hpp). The trigger snapshot is replaced twice a second, so the volumes
         // are fingerprinted and the surface is rebuilt only when they change (a zone opening,
@@ -152,41 +202,7 @@ namespace overlay
                 a.pending_fingerprint = 0;
             } // a running build for the old map is dropped
             std::vector<area::Hull> hulls;
-            std::uint64_t fingerprint = 1469598103934665603ull; // FNV-1a
-            auto mix = [&](std::int64_t value) {
-                for (int i = 0; i < 8; ++i)
-                {
-                    fingerprint ^= static_cast<std::uint64_t>(value >> (i * 8)) & 0xFF;
-                    fingerprint *= 1099511628211ull;
-                }
-            };
-            for (const auto& marker : snapshot->markers)
-            {
-                const auto role = triggers::region(marker.fields);
-                if (role != triggers::Region::enabled_player && role != triggers::Region::life) continue;
-                nav::Vec3 origin{}, angles{};
-                if (!triggers::current_pose(marker, origin, angles)) continue;
-                for (const auto& mesh : marker.meshes)
-                {
-                    std::vector<std::vector<nav::Vec3>> faces;
-                    for (const auto& face : mesh.faces)
-                    {
-                        std::vector<nav::Vec3> points;
-                        for (const auto v : face)
-                        {
-                            const auto p = origin + (marker.shape == "Cylinder" ? v : zombies::rotate(v, angles));
-                            points.push_back(p);
-                            mix(std::lround(p.x * 4));
-                            mix(std::lround(p.y * 4));
-                            mix(std::lround(p.z * 4));
-                        }
-                        faces.push_back(std::move(points));
-                    }
-                    mix(role == triggers::Region::life ? 2 : 1);
-                    area::Hull hull;
-                    if (area::make_hull(std::move(faces), role == triggers::Region::life, hull)) hulls.push_back(std::move(hull));
-                }
-            }
+            const auto fingerprint = collect_hulls(*snapshot, hulls);
             if (fingerprint == a.surface.fingerprint || (a.pending.valid() && fingerprint == a.pending_fingerprint)) return a.surface;
             // One build at a time: a newer change is picked up by a later snapshot once it ends.
             if (a.pending.valid()) return a.surface;
@@ -200,6 +216,72 @@ namespace overlay
             return a.surface;
         }
     } // namespace
+
+    // Clip for the floor paint: the path nodes near any zone sphere (the reach test keeps floor a
+    // player can stand on), and the enabled and life volumes whose bounds reach a zone. Without a
+    // fresh trigger snapshot the paint is not clipped by volumes.
+    void add_playable_clip(const nav::Graph& g, collision_gpu::Paint& paint)
+    {
+        paint.clip = false;
+        paint.hull_count = paint.plane_count = paint.node_count = 0;
+        for (const auto& node : g.nodes)
+        {
+            if (paint.node_count >= collision_gpu::Paint::max_nodes) break;
+            for (int z = 0; z < paint.zone_count; ++z)
+            {
+                const float* c = paint.zones[z];
+                const auto d = node.origin - nav::Vec3{c[0], c[1], c[2]};
+                const float reach = c[3] + paint.reach_flat;
+                if (nav::dot(d, d) > reach * reach) continue;
+                auto& out = paint.nodes[paint.node_count++];
+                out[0] = node.origin.x;
+                out[1] = node.origin.y;
+                out[2] = node.origin.z;
+                break;
+            }
+        }
+        const auto snapshot = triggers::snapshot();
+        if (!snapshot || !triggers::fresh(*snapshot, g, GetTickCount64())) return;
+        if (clip_hulls.source != snapshot)
+        {
+            clip_hulls.source = snapshot;
+            collect_hulls(*snapshot, clip_hulls.hulls);
+        }
+        paint.clip = true;
+        for (const auto& hull : clip_hulls.hulls)
+        {
+            const int planes = static_cast<int>(hull.planes.size());
+            if (planes > 64) continue; // the shader tests at most 64 planes per hull
+            if (paint.hull_count >= collision_gpu::Paint::max_hulls || paint.plane_count + planes > collision_gpu::Paint::max_planes) break;
+            bool touches = false;
+            for (int z = 0; z < paint.zone_count && !touches; ++z)
+            {
+                const float* c = paint.zones[z];
+                touches = hull.hi.x >= c[0] - c[3] && hull.lo.x <= c[0] + c[3] && hull.hi.y >= c[1] - c[3] && hull.lo.y <= c[1] + c[3] &&
+                          hull.hi.z >= c[2] - c[3] - paint.lift && hull.lo.z <= c[2] + c[3];
+            }
+            if (!touches) continue;
+            auto& lo = paint.hull_lo[paint.hull_count];
+            auto& hi = paint.hull_hi[paint.hull_count];
+            lo[0] = hull.lo.x;
+            lo[1] = hull.lo.y;
+            lo[2] = hull.lo.z;
+            lo[3] = static_cast<float>(paint.plane_count);
+            hi[0] = hull.hi.x;
+            hi[1] = hull.hi.y;
+            hi[2] = hull.hi.z;
+            hi[3] = static_cast<float>(planes);
+            for (const auto& plane : hull.planes)
+            {
+                auto& out = paint.planes[paint.plane_count++];
+                out[0] = plane.first.x;
+                out[1] = plane.first.y;
+                out[2] = plane.first.z;
+                out[3] = plane.second;
+            }
+            ++paint.hull_count;
+        }
+    }
 
     // GPU path for the collision view: the same faces as draw_collision, turned into
     // clip-space vertices for collision_gpu (exact per-pixel occlusion, no stacking).
@@ -910,13 +992,10 @@ namespace overlay
             if (settings.wind_aid) draw_wind(list, cam, staffs, width, height, sx, sy, settings.wind_details);
             if (settings.fire_aid) draw_fire(list, cam, staffs, width, height, sx, sy, settings.fire_details);
         }
-        // Robot footstep rings in the world pass (under the weapon), their readout at Present.
-        if (settings.robot_steps && (world || present_part) && g.map == "maps/mp/zm_tomb.d3dbsp")
-        {
-            const auto robots = robot::snapshot();
-            if (world) draw_robot_world(list, cam, robots, sx, sy);
-            if (present_part && settings.robot_details) draw_robot_text(list, robots, width, height);
-        }
+        // Robot footsteps: the floor paint is drawn by the injection (inject_world), the optional
+        // readout here at Present.
+        if (settings.robot_steps && settings.robot_details && present_part && g.map == "maps/mp/zm_tomb.d3dbsp")
+            draw_robot_text(list, robot::snapshot(), width, height);
         if (world && (settings.mob_skulls || settings.mob_shock_boxes || settings.mob_afterlife_spawns) &&
             g.map == "maps/mp/zm_prison.d3dbsp")
             draw_mob(list, cam, mob::snapshot(), height, sx, sy);
@@ -927,6 +1006,13 @@ namespace overlay
             const auto avogadro_view = avogadro::snapshot();
             if (world) draw_avogadro_world(list, cam, g, avogadro_view, label_size, sx, sy);
             if (present_part && settings.avogadro_aid) draw_avogadro_text(list, cam, g, avogadro_view, width, height, sx, sy);
+        }
+        // Origins Panzer aid: zones, spots and hitboxes in the world pass, its text at Present.
+        if (settings.panzer_aid && (world || present_part) && g.map == "maps/mp/zm_tomb.d3dbsp")
+        {
+            const auto panzer_view = panzer::snapshot();
+            if (world) draw_panzer_world(list, cam, g, panzer_view, label_size, sx, sy);
+            if (present_part) draw_panzer_text(list, cam, g, panzer_view, width, height, sx, sy);
         }
         if (world && settings.wallhack) draw_zombie_markers(list, cam, frame, g, sx, sy);
         list->PopClipRect();
