@@ -93,14 +93,16 @@ namespace mob
         void box_impl()
         {
             gsc_args::Arguments args;
-            int index = 0, planar = 0;
+            int index = 0, planar = 0, shocked = 0;
             Box box;
-            if (!args.capture(5) || !args.integer(0, index) || !args.vector(1, box.origin) || !args.vector(2, box.mins) ||
-                !args.vector(3, box.maxs) || !args.integer(4, planar) || !args.unchanged())
+            if (!args.capture(6) || !args.integer(0, index) || !args.vector(1, box.origin) || !args.vector(2, box.mins) ||
+                !args.vector(3, box.maxs) || !args.integer(4, planar) || !args.integer(5, shocked) || !args.unchanged())
                 return;
-            if (index < 0 || index >= static_cast<int>(current.boxes.size()) || !box_bounds(box.mins, box.maxs) || planar < 0 || planar > 1)
+            if (index < 0 || index >= static_cast<int>(current.boxes.size()) || !box_bounds(box.mins, box.maxs) || planar < 0 ||
+                planar > 1 || shocked < 0 || shocked > 1)
                 return;
             box.planar = planar == 1;
+            box.shocked = shocked == 1;
             box.updated = GetTickCount64();
             std::lock_guard lock(guard);
             current.boxes[static_cast<std::size_t>(index)] = box;

@@ -1,6 +1,9 @@
 #pragma once
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <string>
+#include <vector>
 
 // Strafe trainer model: an independent re-implementation of how one player move changes the horizontal
 // velocity (friction, acceleration toward the wish direction, then each axis truncated toward zero), from
@@ -253,6 +256,198 @@ namespace strafe
             v = step(v, b.best, in);
         }
         return v.speed();
+    }
+
+    // Gain rose: the speed change of one move for every wish direction around the view, at the current frame length.
+    // It shows how the frame length and the heading against the world axes decide what strafing can gain, because
+    // the cut toward zero on each world axis erases any per-axis gain under 1 u/s.
+    struct Rose
+    {
+        int steps = 0;
+        std::vector<float> gain;  // speed change of the move per direction, after the per-axis truncation
+        std::vector<float> ideal; // the same without truncation
+        float best_gain = 0, best_offset = 0;             // largest truncated change and its offset
+        float ideal_best_gain = 0, ideal_best_offset = 0; // largest untruncated change and its offset
+
+        // Direction i as an offset from the view yaw, degrees, positive = to the left, from -180 up to (not incl.) 180.
+        float offset(int i) const { return -180.0f + 360.0f * static_cast<float>(i) / static_cast<float>(steps); }
+    };
+
+    // The rose's input: the held keys as a full press (127), or W alone when no key is held, so the wish speed is
+    // the one a full key press gives in this state (ground, sprint, ADS, speed scale).
+    inline Input rose_input(Input in)
+    {
+        auto full = [](int axis) { return axis > 0 ? 127 : (axis < 0 ? -127 : 0); };
+        in.forward = full(in.forward);
+        in.right = full(in.right);
+        if (!in.moving()) in.forward = 127;
+        return in;
+    }
+
+    // Upper bound of the speed after truncation for every wish yaw in a range, by interval arithmetic over `step`:
+    // the push is the wish speed minus the speed along the wish direction, clamped to 0 and the acceleration cap,
+    // and truncation toward zero leaves at most floor(|x|) and floor(|y|). Built once per velocity and state.
+    struct TruncationBound
+    {
+        Velocity v; // after ground friction
+        double speed = 0, wish = 0, cap = 0;
+        bool moving = false;
+
+        TruncationBound(Velocity start, const Input& in)
+        {
+            const float dt = static_cast<float>(in.msec) * 0.001f;
+            v = in.ground ? apply_friction(start, dt) : start;
+            speed = std::sqrt(static_cast<double>(v.x) * v.x + static_cast<double>(v.y) * v.y);
+            wish = wish_speed(in);
+            cap = dt * (in.ground ? ground_accel : air_accel) * std::max(wish, static_cast<double>(stop_speed));
+            moving = in.moving();
+        }
+
+        // Wish yaws turning left from the direction (c0, s0) to (c1, s1), cos and sin of both ends, less than 90
+        // degrees apart. A maximum or minimum of cos, sin or the speed along the wish direction lies inside the range
+        // where its derivative changes sign between the ends.
+        float operator()(double c0, double s0, double c1, double s1) const
+        {
+            double most_x = std::abs(v.x), most_y = std::abs(v.y);
+            if (moving)
+            {
+                double cos_low = std::min(c0, c1), cos_high = std::max(c0, c1);
+                double sin_low = std::min(s0, s1), sin_high = std::max(s0, s1);
+                if (s0 <= 0 && s1 >= 0 && c0 + c1 > 0) cos_high = 1;
+                if (s0 >= 0 && s1 <= 0 && c0 + c1 < 0) cos_low = -1;
+                if (c0 >= 0 && c1 <= 0 && s0 + s1 > 0) sin_high = 1;
+                if (c0 <= 0 && c1 >= 0 && s0 + s1 < 0) sin_low = -1;
+                // Speed along the wish direction and its derivative.
+                const double a0 = c0 * v.x + s0 * v.y, a1 = c1 * v.x + s1 * v.y;
+                const double d0 = c0 * v.y - s0 * v.x, d1 = c1 * v.y - s1 * v.x;
+                double along_low = std::min(a0, a1), along_high = std::max(a0, a1);
+                if (d0 >= 0 && d1 <= 0 && a0 + a1 > 0) along_high = speed;
+                if (d0 <= 0 && d1 >= 0 && a0 + a1 < 0) along_low = -speed;
+                const double push_low = std::clamp(wish - along_high, 0.0, cap), push_high = std::clamp(wish - along_low, 0.0, cap);
+                auto reach = [&](double base, double low, double high) {
+                    const double p0 = low * push_low, p1 = low * push_high, p2 = high * push_low, p3 = high * push_high;
+                    const double least = std::min(std::min(p0, p1), std::min(p2, p3)), most = std::max(std::max(p0, p1), std::max(p2, p3));
+                    return std::max(std::abs(base + least), std::abs(base + most));
+                };
+                most_x = reach(v.x, cos_low, cos_high);
+                most_y = reach(v.y, sin_low, sin_high);
+            }
+            // A little for the float rounding of the model move.
+            const float margin = 0.002f;
+            return Velocity{std::floor(static_cast<float>(most_x) + margin), std::floor(static_cast<float>(most_y) + margin)}.speed();
+        }
+    };
+
+    // For `steps` wish directions (absolute yaw = view_yaw + offset), the speed change of one move from `v` with the
+    // state in `held` (msec included), at least 8 steps. Pure. Each entry is the best change anywhere in its bin (offset(i) +- half a
+    // step) on a grid of 64 samples per bin, not only at the bin centre: after truncation a move gains only in narrow
+    // windows (at 8 ms in the air from 285 u/s about 0.7 degrees wide), which a plain 1 degree scan mostly steps
+    // over, so the result would jump when the view turns by a fraction of a degree.
+    //
+    // Most of the grid is skipped: `TruncationBound` gives the most a bin, or an eighth of it, can reach, and only the
+    // eighths that could beat the bin's centre value are sampled (8 samples each). Where the untruncated change at
+    // the centre is -1 u/s or less, only eighths that could beat the best centre of the rose are sampled, to keep the
+    // cost down at 1 ms frames. Those thresholds are fixed before the fine pass and every grid is symmetric about the
+    // bin centre, so the result does not depend on scan order and mirrored headings give mirrored roses.
+    inline Rose gain_rose(Velocity v, const Input& held, float view_yaw, int steps = 360)
+    {
+        Rose out;
+        out.steps = std::max(steps, 8);
+        out.gain.assign(out.steps, -1e9f);
+        out.ideal.assign(out.steps, -1e9f);
+        const Input in = rose_input(held);
+        const float now = v.speed();
+        const float width = 360.0f / static_cast<float>(out.steps);
+        std::vector<float> at(out.steps), ideal_at(out.steps); // offset of each bin's best sample
+        // One model move gives both values: the truncation is its last operation.
+        auto sample = [&](int i, float offset) {
+            const Velocity raw = step(v, view_yaw + offset, in, false);
+            const float gain = Velocity{truncate_axis(raw.x), truncate_axis(raw.y)}.speed() - now;
+            const float ideal = raw.speed() - now;
+            if (gain > out.gain[i])
+            {
+                out.gain[i] = gain;
+                at[i] = offset;
+            }
+            if (ideal > out.ideal[i])
+            {
+                out.ideal[i] = ideal;
+                ideal_at[i] = offset;
+            }
+        };
+        for (int i = 0; i < out.steps; ++i)
+            sample(i, out.offset(i));
+        const float best_centre = *std::max_element(out.gain.begin(), out.gain.end());
+        std::vector<float> beat(out.steps);
+        for (int i = 0; i < out.steps; ++i)
+            beat[i] = (out.ideal[i] > -1.0f ? out.gain[i] : std::max(out.gain[i], best_centre)) + 1e-4f;
+        // Cos and sin of the bin edges (edge i is the low end of bin i), shared by neighbouring bins, and of the
+        // eighths inside a bin, by turning the previous direction (no trig call per point).
+        const TruncationBound bound(v, in);
+        const double first = (static_cast<double>(view_yaw) + out.offset(0) - width * 0.5) / degrees;
+        const double turn = width / degrees, turn_cos = std::cos(turn), turn_sin = std::sin(turn);
+        const double part_cos = std::cos(turn / 8.0), part_sin = std::sin(turn / 8.0);
+        std::vector<double> edge_cos(out.steps + 1), edge_sin(out.steps + 1);
+        edge_cos[0] = std::cos(first);
+        edge_sin[0] = std::sin(first);
+        for (int i = 0; i < out.steps; ++i)
+        {
+            edge_cos[i + 1] = edge_cos[i] * turn_cos - edge_sin[i] * turn_sin;
+            edge_sin[i + 1] = edge_sin[i] * turn_cos + edge_cos[i] * turn_sin;
+        }
+        for (int i = 0; i < out.steps; ++i)
+        {
+            if (bound(edge_cos[i], edge_sin[i], edge_cos[i + 1], edge_sin[i + 1]) - now <= beat[i]) continue;
+            double c0 = edge_cos[i], s0 = edge_sin[i];
+            for (int j = 0; j < 8; ++j)
+            {
+                const double c1 = j == 7 ? edge_cos[i + 1] : c0 * part_cos - s0 * part_sin;
+                const double s1 = j == 7 ? edge_sin[i + 1] : s0 * part_cos + c0 * part_sin;
+                if (bound(c0, s0, c1, s1) - now > beat[i])
+                    for (int s = 8 * j; s < 8 * j + 8; ++s)
+                        sample(i, out.offset(i) + width * (static_cast<float>(2 * s + 1) / 128.0f - 0.5f));
+                c0 = c1;
+                s0 = s1;
+            }
+        }
+        for (int i = 0; i < out.steps; ++i)
+        {
+            if (i == 0 || out.gain[i] > out.best_gain)
+            {
+                out.best_gain = out.gain[i];
+                out.best_offset = at[i];
+            }
+            if (i == 0 || out.ideal[i] > out.ideal_best_gain)
+            {
+                out.ideal_best_gain = out.ideal[i];
+                out.ideal_best_offset = ideal_at[i];
+            }
+        }
+        return out;
+    }
+
+    // Degrees between a yaw and the nearest world axis, 0 to 45.
+    inline float off_axis(float yaw)
+    {
+        const float a = std::fmod(std::abs(yaw), 90.0f);
+        return std::min(a, 90.0f - a);
+    }
+
+    // The com_maxfps values whose frame length is `msec`: the engine uses 1000 / com_maxfps (integer division),
+    // so msec k comes from floor(1000 / (k + 1)) + 1 up to floor(1000 / k). 1 ms is also what an uncapped game
+    // (com_maxfps 0) runs at on a fast PC. Some lengths have no value (for example 48 ms): "none".
+    inline std::string maxfps_band(int msec)
+    {
+        if (msec <= 0) return "?";
+        const int low = 1000 / (msec + 1) + 1, high = 1000 / msec;
+        char text[32]{};
+        if (low > high)
+            std::snprintf(text, sizeof(text), "none");
+        else if (low == high)
+            std::snprintf(text, sizeof(text), "%d", low);
+        else
+            std::snprintf(text, sizeof(text), "%d-%d%s", low, high, msec == 1 ? " or 0" : "");
+        return text;
     }
 
     // 0-100: share of the possible speed gain that was reached.

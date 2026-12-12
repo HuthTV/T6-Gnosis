@@ -10,6 +10,7 @@ namespace zombies
         std::uint32_t entity = 0, actor = 0, sentient = 0;
         std::uint16_t number = 0, classname = 0;
         int special = 0;
+        std::uint64_t seen = 0; // tick of the last scan that listed it (held markers keep it)
     };
 
     struct Snapshot
@@ -125,6 +126,21 @@ namespace zombies
     bool still_living(const Marker& marker, nav::Vec3& origin);
     // Live origin plus entity bounds (local mins/maxs) of a still-living marker.
     bool living_bounds(const Marker& marker, nav::Vec3& origin, nav::Vec3& mins, nav::Vec3& maxs);
+
+    // One live read of a still-living marker for the zombie markers: origin, entity bounds
+    // (bounds false when they fail the living_bounds checks) and health. health is the entity's
+    // health (+0x1A8), max_health its maxhealth (+0x1AC). The script health setter (fingerprint
+    // zfp_health_setter) writes both for an entity without a client, so max_health is whatever
+    // health a script last set: the round's health at spawn, or less for a zombie respawned
+    // after a cleanup with the health it had left. Damage lowers only health.
+    struct Live
+    {
+        nav::Vec3 origin{}, mins{}, maxs{};
+        bool bounds = false;
+        int health = 0, max_health = 0;
+    };
+
+    bool living(const Marker& marker, Live& out);
     // The still-living marker's current route (decode_route), read twice and kept only when
     // both reads agree. Origin is its live position.
     bool route(const Marker& marker, const nav::Graph& g, Route& out, nav::Vec3& origin);

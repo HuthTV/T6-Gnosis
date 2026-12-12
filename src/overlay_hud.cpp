@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <vector>
 #include "overlay_shared.hpp"
 #include "fonts.hpp"
 #include "movement.hpp"
@@ -332,5 +333,149 @@ namespace overlay
             std::snprintf(label, sizeof(label), "frames %d ms %d%%", t.usual_msec, t.usual_share);
             line(label);
         }
+    }
+} // namespace overlay
+
+namespace overlay
+{
+    namespace
+    {
+        // The gain rose is computed once per move: a new trainer stamp, velocity, state or view yaw recomputes it.
+        struct RoseCache
+        {
+            bool valid = false;
+            ULONGLONG updated = 0;
+            strafe::Velocity velocity;
+            strafe::Input input;
+            float view_yaw = 0;
+            strafe::Rose rose;
+        };
+
+        RoseCache rose_cache;
+
+        bool same_input(const strafe::Input& a, const strafe::Input& b)
+        {
+            return a.msec == b.msec && a.forward == b.forward && a.right == b.right && a.ground == b.ground && a.sprint == b.sprint &&
+                   a.ads == b.ads && a.speed == b.speed && a.ground_scale == b.ground_scale;
+        }
+
+        const strafe::Rose& cached_rose(const movement::Trainer& t)
+        {
+            auto& c = rose_cache;
+            if (!c.valid || c.updated != t.updated || c.velocity.x != t.velocity.x || c.velocity.y != t.velocity.y ||
+                c.view_yaw != t.view_yaw || !same_input(c.input, t.input))
+            {
+                c = {true, t.updated, t.velocity, t.input, t.view_yaw, strafe::gain_rose(t.velocity, t.input, t.view_yaw, 360)};
+            }
+            return c.rose;
+        }
+    } // namespace
+
+    // Gain rose (2026-12-11): for each wish direction, the speed change of one move from the current velocity at the
+    // usual frame length, with and without the per-axis truncation. Up is the view. Shows why frame length and the
+    // heading against the world axes change what strafing gains. Model only (strafe_model.hpp), walls and slopes
+    // are not modelled.
+    void draw_gain_rose(float width, float height, const FrameInfo& frame)
+    {
+        const auto t = movement::trainer();
+        const auto now = GetTickCount64();
+        if (!t.valid || now - t.updated > 1000 || !frame.camera_valid || t.input.msec <= 0) return;
+        const auto& rose = cached_rose(t);
+        if (rose.steps <= 0) return;
+        const auto& cam = frame.camera;
+        const float scale = height / 1080.0f;
+        const float camera_yaw = std::atan2(cam.forward.y, cam.forward.x) * strafe::degrees;
+        // Right of the strafe trainer strip (which spans 230 units each side of the centre, plus its wall glyph).
+        const ImVec2 center(width * 0.5f + 360.0f * scale, height * 0.5f + 60.0f * scale);
+        // Fixed signed square-root scale: radius = base + k * sign(d) * sqrt(|d|), |d| capped at 64 u/s. A 0.5 u/s gain
+        // still moves the curve about 4 units at 1080p while a 30 u/s ground loss stays inside the circle.
+        const float base = 55.0f * scale, cap = 64.0f, k = base * 0.8f / std::sqrt(cap);
+        const float rim = base + k * std::sqrt(cap);
+        auto radius = [&](float d) {
+            const float m = std::sqrt(std::min(std::abs(d), cap));
+            return base + (d < 0 ? -k * m : k * m);
+        };
+        // Screen point at absolute yaw `yaw` (degrees) and distance `r`: up = camera view, positive yaw offset = left.
+        auto at = [&](float yaw, float r) {
+            const float a = strafe::wrap(yaw - camera_yaw) / strafe::degrees;
+            return ImVec2(center.x - r * std::sin(a), center.y - r * std::cos(a));
+        };
+        const ImU32 green = IM_COL32(64, 217, 115, 255), red = IM_COL32(235, 80, 70, 255), grey = IM_COL32(150, 150, 150, 200),
+                    zero = IM_COL32(200, 200, 200, 90), yellow = IM_COL32(240, 200, 60, 255), axis = IM_COL32(120, 190, 255, 230);
+        auto* list = ImGui::GetBackgroundDrawList();
+
+        list->AddCircleFilled(center, rim + 4 * scale, IM_COL32(20, 20, 20, 90), 64);
+        list->AddCircle(center, base, zero, 64, 1.0f * scale);
+
+        const int n = rose.steps;
+        static std::vector<ImVec2> ideal, cut, ring; // reused every frame (render thread only)
+        ideal.resize(n);
+        cut.resize(n);
+        ring.resize(n);
+        for (int i = 0; i < n; ++i)
+        {
+            const float yaw = t.view_yaw + rose.offset(i);
+            ideal[i] = at(yaw, radius(rose.ideal[i]));
+            cut[i] = at(yaw, radius(rose.gain[i]));
+            ring[i] = at(yaw, base);
+        }
+        // Without truncation: thin gray line under the real curve.
+        list->AddPolyline(ideal.data(), n, grey, ImDrawFlags_Closed, 1.0f * scale);
+        // After truncation: gain outward in green, loss inward in red, the area to the zero circle lightly filled.
+        // The fill is one thin quad per bin (about 1 px wide at the zero circle). Anti-aliased fills need clockwise
+        // winding, and gain and loss quads wind opposite ways, so their fringes would overlap the neighbours and
+        // stripe the fill. Plain fills share exact edges, and the 2 px curve on top gives the smooth edge.
+        const ImDrawListFlags flags = list->Flags;
+        list->Flags &= ~ImDrawListFlags_AntiAliasedFill;
+        for (int i = 0; i < n; ++i)
+        {
+            const int j = (i + 1) % n;
+            const float a = rose.gain[i], b = rose.gain[j];
+            if (a > 0 && b > 0) list->AddQuadFilled(ring[i], cut[i], cut[j], ring[j], IM_COL32(64, 217, 115, 60));
+            if (a < 0 && b < 0) list->AddQuadFilled(ring[i], cut[i], cut[j], ring[j], IM_COL32(235, 80, 70, 50));
+        }
+        list->Flags = flags;
+        for (int i = 0; i < n; ++i)
+        {
+            const int j = (i + 1) % n;
+            const float a = rose.gain[i], b = rose.gain[j];
+            const float mid = (a + b) * 0.5f;
+            const ImU32 color = mid > 0 ? green : (mid < 0 ? red : IM_COL32(220, 220, 220, 160));
+            list->AddLine(cut[i], cut[j], color, 2.0f * scale);
+        }
+        // World X and Y axes: four ticks on the rim, the +X one longer.
+        for (int q = 0; q < 4; ++q)
+        {
+            const float yaw = 90.0f * static_cast<float>(q);
+            list->AddLine(at(yaw, rim - 3 * scale), at(yaw, rim + (q == 0 ? 10.0f : 6.0f) * scale), axis, 2.0f * scale);
+        }
+        // Best direction after truncation (only when some direction gains).
+        if (rose.best_gain > 0)
+            list->AddCircleFilled(at(t.view_yaw + rose.best_offset, radius(rose.best_gain)), 3.0f * scale, IM_COL32(235, 255, 240, 255));
+        // Current velocity direction: a short white line from the centre.
+        const float speed = t.velocity.speed();
+        const float heading = speed >= 1.0f ? std::atan2(t.velocity.y, t.velocity.x) * strafe::degrees : t.view_yaw;
+        if (speed >= 1.0f) list->AddLine(center, at(heading, base * 0.55f), IM_COL32(245, 245, 245, 230), 2.0f * scale);
+        // Where the held keys push now: a yellow triangle on the rim pointing outward.
+        if (t.input.moving())
+        {
+            const float wish = strafe::wish_yaw_for_view(t.view_yaw, t.input);
+            const float s = 6.0f * scale;
+            list->AddTriangleFilled(at(wish, rim + 2 * s), at(wish - 5.0f, rim), at(wish + 5.0f, rim), yellow);
+        }
+
+        // One line under it: frame length, the com_maxfps band, the best gain per move and per second, angle off the axis.
+        char label[160]{};
+        const int msec = t.input.msec;
+        std::snprintf(label, sizeof(label), "%d ms (com_maxfps %s) best %+.2f u/s per move, %+.0f u/s per s, %.0f deg off axis", msec,
+                      strafe::maxfps_band(msec).c_str(), rose.best_gain, rose.best_gain * 1000.0f / static_cast<float>(msec),
+                      strafe::off_axis(heading));
+        const float size = 17.0f * scale;
+        const auto extent = fonts::get(size)->CalcTextSizeA(size, 10000, 0, label);
+        // Left-aligned with the rose, pulled in so it never leaves the screen.
+        const float x = std::max(8 * scale, std::min(center.x - rim, width - 8 * scale - extent.x));
+        const ImVec2 text_at(x, center.y + rim + 12 * scale);
+        list->AddText(fonts::get(size), size, ImVec2(text_at.x + scale, text_at.y + scale), IM_COL32(0, 0, 0, 200), label);
+        list->AddText(fonts::get(size), size, text_at, IM_COL32(225, 230, 235, 255), label);
     }
 } // namespace overlay

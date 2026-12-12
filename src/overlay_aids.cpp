@@ -711,7 +711,7 @@ namespace overlay
     // skull (green when the predicted check catches it, cyan in its 1.6 s reveal), the
     // skull's bounds (the lightning-hands target, approximate), the predicted tomahawk arc
     // and check ring while the tomahawk is owned, the last real flight and check for a
-    // few seconds, and in Afterlife the shock boxes with where to stand to reach them.
+    // few seconds, and the shock boxes with where to stand to reach them, alive or in Afterlife.
     void draw_mob(ImDrawList* list, const nav::Camera& cam, const mob::View& view, float height, float sx, float sy)
     {
         const auto now = GetTickCount64();
@@ -876,63 +876,35 @@ namespace overlay
                 list->AddText(fonts::get(font_size), font_size, ImVec2(p.x - r, p.y + r + 2), color, text);
             }
         }
-        if (settings.mob_shock_boxes && live && view.state.afterlife)
+        if (settings.mob_shock_boxes && live)
         {
+            // Alive too (user request 2026-12-03): the ghost starts where the player stood, and vanilla
+            // measures from the ghost, so a frag-into-Afterlife setup needs the range before going down.
+            // The range is static around the box, so the same shape holds in both states.
             const auto player = view.state.player;
-            // Declutter (user screenshot 2026-10-14): outlines only for boxes within 1000 units,
-            // and the range shape only for the nearest box once within 600.
-            constexpr float outline_distance = 1000, range_distance = 600;
-            const mob::Box* nearest = nullptr;
-            float nearest_distance = 0;
+            // A ring for each box within 1800 units that is not shocked yet (user 2026-12-03: three
+            // times the earlier 600, a ring per box instead of only the nearest one, no bounds
+            // outlines, a box's ring goes once it is shocked and comes back if it resets).
+            constexpr float range_distance = 1800;
             for (const auto& b : view.boxes)
             {
-                if (!mob::fresh(b.updated, now, mob::box_ms)) continue;
+                if (!mob::fresh(b.updated, now, mob::box_ms) || b.shocked) continue;
                 const auto d = player - b.origin;
-                const float distance = std::sqrt(nav::dot(d, d));
-                if (!nearest || distance < nearest_distance)
-                {
-                    nearest = &b;
-                    nearest_distance = distance;
-                }
-            }
-            for (const auto& b : view.boxes)
-            {
-                if (!mob::fresh(b.updated, now, mob::box_ms)) continue;
-                const auto to = player - b.origin;
-                if (nav::dot(to, to) > outline_distance * outline_distance) continue;
-                box(b.mins, b.maxs, &b == nearest ? IM_COL32(255, 200, 80, 230) : IM_COL32(255, 200, 80, 110));
-                if (&b != nearest || nearest_distance > range_distance) continue;
-                // The activation range, static around the box (user request 2026-10-14: the
-                // earlier ring followed the player's height). Door boxes test distance2d, an
-                // infinite column: a hollow cylinder, drawn 128 above and below the box. The other
-                // boxes test 3D distance: a wire sphere (horizontal and two vertical great circles).
-                const auto d = player - b.origin;
+                const float distance_squared = nav::dot(d, d);
+                if (distance_squared > range_distance * range_distance) continue;
+                // The activation range, one level ring centred on the box origin (user 2026-12-03: no
+                // vertical rings). Door boxes test distance2d, an infinite column the ring describes
+                // exactly. The other boxes test 3D distance: the ring is the sphere's widest slice.
                 const float reach = mob::interact_range;
-                const bool inside = b.planar ? d.x * d.x + d.y * d.y < reach * reach : nav::dot(d, d) < reach * reach;
-                const ImU32 color = inside ? IM_COL32(60, 230, 110, 200) : IM_COL32(200, 200, 210, 120);
-                constexpr int segments = 48;
-                auto circle = [&](auto point) {
-                    for (int k = 0; k < segments; ++k)
-                        segment(point(6.2831853f * k / segments), point(6.2831853f * (k + 1) / segments), color, 1.5f);
-                };
+                const bool inside = b.planar ? d.x * d.x + d.y * d.y < reach * reach : distance_squared < reach * reach;
+                const ImU32 color = inside ? IM_COL32(60, 230, 110, 220) : IM_COL32(200, 200, 210, 150);
+                constexpr int segments = 64;
                 const auto o = b.origin;
-                if (b.planar)
+                for (int k = 0; k < segments; ++k)
                 {
-                    constexpr float half_height = 128;
-                    for (const float z : {o.z - half_height, o.z + half_height})
-                        circle([&](float a) { return nav::Vec3{o.x + reach * std::cos(a), o.y + reach * std::sin(a), z}; });
-                    for (int k = 0; k < 8; ++k)
-                    {
-                        const float a = 6.2831853f * k / 8;
-                        segment(nav::Vec3{o.x + reach * std::cos(a), o.y + reach * std::sin(a), o.z - half_height},
-                                nav::Vec3{o.x + reach * std::cos(a), o.y + reach * std::sin(a), o.z + half_height}, color, 1.5f);
-                    }
-                }
-                else
-                {
-                    circle([&](float a) { return nav::Vec3{o.x + reach * std::cos(a), o.y + reach * std::sin(a), o.z}; });
-                    circle([&](float a) { return nav::Vec3{o.x + reach * std::cos(a), o.y, o.z + reach * std::sin(a)}; });
-                    circle([&](float a) { return nav::Vec3{o.x, o.y + reach * std::cos(a), o.z + reach * std::sin(a)}; });
+                    const float a = 6.2831853f * k / segments, c = 6.2831853f * (k + 1) / segments;
+                    segment(nav::Vec3{o.x + reach * std::cos(a), o.y + reach * std::sin(a), o.z},
+                            nav::Vec3{o.x + reach * std::cos(c), o.y + reach * std::sin(c), o.z}, color, 2);
                 }
             }
         }

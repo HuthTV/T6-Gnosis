@@ -86,6 +86,30 @@ namespace overlay
 
         ULONGLONG last_frame = 0;
 
+        // The camera for one frame's drawing (injection and Present, both under guard). The
+        // render thread reads it while the game writes it, and a read can fail: drawing then
+        // reuses the last good camera of the same map for up to 100 ms instead of skipping every
+        // world overlay for that frame (user footage 2026-11-28: all health bars flashed out).
+        std::shared_ptr<const nav::Graph> held_graph;
+        nav::Camera held_camera{};
+        ULONGLONG held_at = 0;
+
+        bool frame_camera(nav::Camera& out, const std::shared_ptr<const nav::Graph>& g)
+        {
+            if (!g) return false;
+            const auto now = GetTickCount64();
+            if (nav::read_camera(out, *g))
+            {
+                held_graph = g;
+                held_camera = out;
+                held_at = now;
+                return true;
+            }
+            if (held_graph != g || now - held_at > 100) return false;
+            out = held_camera;
+            return true;
+        }
+
         template<class T> void release(T*& p)
         {
             if (p)
@@ -326,7 +350,7 @@ namespace overlay
             const auto g = nav::graph();
             if (!g) return;
             nav::Camera cam{};
-            if (!nav::read_camera(cam, *g)) return;
+            if (!frame_camera(cam, g)) return;
             const float sx = static_cast<float>(backbuffer_width) / static_cast<float>(cam.x + cam.width);
             const float sy = static_cast<float>(backbuffer_height) / static_cast<float>(cam.y + cam.height);
             collision_gpu::Batch batch;
@@ -382,8 +406,10 @@ namespace overlay
             if ((settings.robot_steps || settings.tank_clue) && g->map == "maps/mp/zm_tomb.d3dbsp")
             {
                 if (settings.robot_steps) build_robot_paint(robot::snapshot(), paint);
-                if (paint.zone_count) add_playable_clip(*g, paint);
-                else if (settings.tank_clue) add_tank_paint(tank::snapshot(), paint);
+                if (paint.zone_count)
+                    add_playable_clip(*g, paint);
+                else if (settings.tank_clue)
+                    add_tank_paint(tank::snapshot(), paint);
                 paint.models = frame_trace::mask_written();
             }
             if (batch.empty() && list.VtxBuffer.empty() && !paint.zone_count) return;
@@ -569,8 +595,9 @@ namespace overlay
             backbuffer_height = desc.Height;
             frame_trace::set_injection(settings.visible && !collision_gpu_failed ? &inject_world : nullptr, buffer);
             // The model mask also keeps the robot floor paint off robots, zombies and props.
-            frame_trace::set_model_mask(settings.visible && !collision_gpu_failed &&
-                                        ((settings.world_collision && settings.collision_in_frame) || settings.robot_steps || settings.tank_clue));
+            frame_trace::set_model_mask(
+                settings.visible && !collision_gpu_failed &&
+                ((settings.world_collision && settings.collision_in_frame) || settings.robot_steps || settings.tank_clue));
             release(buffer);
             if (target && desc.Width && desc.Height)
             {
@@ -600,7 +627,7 @@ namespace overlay
                 ImGui::NewFrame();
                 FrameInfo frame{};
                 frame.graph = nav::graph();
-                frame.camera_valid = frame.graph && nav::read_camera(frame.camera, *frame.graph);
+                frame.camera_valid = frame_camera(frame.camera, frame.graph);
                 frame.player_valid = settings.player_bounds && frame.camera_valid && triggers::player_box(frame.player);
                 frame.despawn_view = despawn::ui::capture(frame.graph);
                 last_despawn_view = frame.despawn_view;
@@ -621,6 +648,7 @@ namespace overlay
                     if (world_done) frame.spawn_count = world_spawn_count;
                     draw_movement_hud(io.DisplaySize.x, io.DisplaySize.y);
                     if (settings.strafe_trainer) draw_strafe_trainer(io.DisplaySize.x, io.DisplaySize.y, frame);
+                    if (settings.gain_rose) draw_gain_rose(io.DisplaySize.x, io.DisplaySize.y, frame);
                     despawn::ui::hud(frame.despawn_view, io.DisplaySize.x, io.DisplaySize.y);
                     // Behind the semi-transparent pause menu: fade everything drawn this frame
                     // (the GPU collision batch is faded while it is built).

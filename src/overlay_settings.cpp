@@ -15,13 +15,14 @@ namespace overlay
 {
     Settings settings;
 
-    std::array<QuickBinding, 24> quick{{
+    std::array<QuickBinding, 25> quick{{
         {"Overlay master switch", "key_overlay", &settings.visible},
         {"Stamina bar", "key_stamina_bar", &settings.stamina_bar},
         {"Speedometer", "key_speedometer", &settings.speedometer},
         {"Jump stats", "key_jump_stats", &settings.jump_stats},
         {"Strafe trainer", "key_strafe_trainer", &settings.strafe_trainer},
         {"Wallhack", "key_wallhack", &settings.wallhack},
+        {"Health bars", "key_health_bars", &settings.health_bars},
         {"Despawn tracker", "key_despawn_tracker", &despawn::ui::settings.enabled},
         {"Spawn points", "key_spawn_points", &settings.spawn_points},
         {"World collision", "key_world_collision", &settings.world_collision},
@@ -65,6 +66,9 @@ namespace overlay
         BoolSetting bool_settings[] = {
             {"overlay", &settings.visible},
             {"wallhack", &settings.wallhack},
+            {"wallhack_boxes", &settings.wallhack_boxes},
+            {"health_bars", &settings.health_bars},
+            {"health_numbers", &settings.health_numbers},
             {"despawn_tracker", &despawn::ui::settings.enabled},
             {"despawn_counts", &despawn::ui::settings.show_hud},
             {"despawn_timer", &despawn::ui::settings.show_phase},
@@ -74,6 +78,7 @@ namespace overlay
             {"jump_stats", &settings.jump_stats},
             {"strafe_trainer", &settings.strafe_trainer},
             {"strafe_numbers", &settings.strafe_numbers},
+            {"gain_rose", &settings.gain_rose},
             {"wind_aid", &settings.wind_aid},
             {"wind_details", &settings.wind_details},
             {"fire_aid", &settings.fire_aid},

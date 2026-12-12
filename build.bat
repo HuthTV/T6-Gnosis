@@ -10,7 +10,7 @@ rem Plugin sources (src\), third-party sources and the unit tests (tests\<name>.
 set "SOURCES=plugin reader overlay overlay_settings overlay_menu overlay_hud overlay_world overlay_aids movement zombies spawns spawns_native despawn despawn_schedule despawn_overlay staff_aid mob_aid grenade_aid robot_aid tank_aid avogadro_aid panzer_aid world_collision collision_gpu frame_trace"
 set "MINHOOK=buffer hook trampoline hde/hde32"
 set "IMGUI=imgui imgui_draw imgui_tables imgui_widgets backends/imgui_impl_dx11 backends/imgui_impl_win32"
-set "TESTS=strafe_model_tests projection_tests zombie_tests spawn_tests spawns_native_tests despawn_tests jump_timing_tests playable_area_tests avogadro_tests panzer_tests grenade_tests robot_tests"
+set "TESTS=strafe_model_tests projection_tests zombie_tests spawn_tests spawns_native_tests despawn_tests jump_timing_tests playable_area_tests avogadro_tests panzer_tests grenade_tests robot_tests gain_rose_tests"
 
 set "T6GNOSIS_VERSION="
 if /i "%~1"=="release" (

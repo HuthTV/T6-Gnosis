@@ -920,43 +920,196 @@ namespace overlay
             }
         }
 
-        // Wallhack: an arrow above each living zombie (a diamond for special enemies), coloured
-        // by the despawn tracker when it is on, with an eye when only the view cone protects it.
-        void draw_zombie_markers(ImDrawList* list, const nav::Camera& cam, const FrameInfo& frame, const nav::Graph& g, float sx, float sy)
+        // Health bar colour: green when full, yellow at half, red when nearly dead.
+        ImU32 health_color(float fraction)
+        {
+            const auto mix = [](int a, int b, float t) { return static_cast<int>(static_cast<float>(a) + (b - a) * t + 0.5f); };
+            if (fraction >= 0.5f)
+            {
+                const float t = (fraction - 0.5f) * 2;
+                return IM_COL32(mix(240, 70, t), mix(200, 210, t), mix(40, 70, t), 255);
+            }
+            const float t = fraction * 2;
+            return IM_COL32(mix(230, 240, t), mix(50, 200, t), 40, 255);
+        }
+
+        // Zombie markers, all through walls. Wallhack: an arrow above each living zombie (a
+        // diamond for special enemies), or with wallhack_boxes its entity bounds as a box,
+        // coloured by the despawn tracker when it is on, with an eye when only the view cone
+        // protects it. Health bars: a bar over each living zombie, its health in points above
+        // it. Stacked upward from the head (or the top of the box): health bar, health, arrow, eye.
+        // Every box is drawn first, then the stacks from the farthest zombie to the nearest, so in
+        // a crowd the nearer bar and number cover the farther ones whole and no box line crosses
+        // them (user report 2026-11-28: numbers cut off in a crowd). Bars and numbers shrink with
+        // distance down to a floor, so a far crowd overlaps less.
+        void draw_zombie_markers(ImDrawList* list, const nav::Camera& cam, const FrameInfo& frame, const nav::Graph& g, float sx, float sy,
+                                 float label_size)
         {
             const auto z = zombies::snapshot();
             if (!z || GetTickCount64() - z->updated > 200 || z->map->map != g.map || z->map->base != g.base || z->map->data != g.data)
                 return;
+
+            struct Item
+            {
+                const zombies::Marker* marker;
+                zombies::Live live;
+                float distance;
+                bool marked, box;
+            };
+
+            std::vector<Item> items;
+            items.reserve(z->markers.size());
             for (const auto& marker : z->markers)
             {
-                if (!despawn::ui::arrow_visible(frame.despawn_view, marker.number)) continue;
-                nav::Vec3 origin{};
-                if (!zombies::still_living(marker, origin)) continue;
-                const auto relative = nav::camera_space(cam, zombies::marker_anchor(origin));
-                if (!nav::point_visible(cam, relative)) continue;
-                const auto p = screen(nav::project(cam, relative), sx, sy);
-                // Fixed 12-pixel arrow with one arrow-height clear gap above
-                // the projected standing head. No skeleton/fallback switching.
-                const ImVec2 left(p.x - 6, p.y - 24), right(p.x + 6, p.y - 24), tip(p.x, p.y - 12);
-                // Draw the black border first so the red interior stays intact.
-                const auto marker_color = despawn::ui::arrow_color(frame.despawn_view, marker.number);
-                if (marker.special)
+                const bool marked = settings.wallhack && despawn::ui::arrow_visible(frame.despawn_view, marker.number);
+                if (!marked && !settings.health_bars) continue;
+                Item item{&marker, {}, 0, marked, false};
+                if (!zombies::living(marker, item.live)) continue;
+                const auto to = item.live.origin - cam.origin;
+                item.distance = std::sqrt(nav::dot(to, to));
+                item.box = marked && settings.wallhack_boxes && item.live.bounds;
+                items.push_back(item);
+            }
+            std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) { return a.distance > b.distance; });
+
+            const auto black = IM_COL32(0, 0, 0, 255);
+            // Pass 1: boxes, each with the anchor of its stack (x, and the screen y the stack grows
+            // up from). anchored false: no part of the stack is drawn.
+            std::vector<ImVec2> anchors(items.size());
+            std::vector<unsigned char> anchored(items.size());
+            for (std::size_t n = 0; n < items.size(); ++n)
+            {
+                const auto& item = items[n];
+                if (!item.box)
                 {
-                    const ImVec2 top(p.x, p.y - 28), east(p.x + 8, p.y - 20), bottom(p.x, p.y - 12), west(p.x - 8, p.y - 20);
-                    list->AddQuad(top, east, bottom, west, IM_COL32(0, 0, 0, 255), 3.0f);
-                    list->AddQuadFilled(top, east, bottom, west, marker_color);
+                    const auto relative = nav::camera_space(cam, zombies::marker_anchor(item.live.origin));
+                    if (!nav::point_visible(cam, relative)) continue;
+                    const auto p = screen(nav::project(cam, relative), sx, sy);
+                    // One arrow-height (12 px) clear gap above the projected standing head. No
+                    // skeleton/fallback switching.
+                    anchors[n] = ImVec2(p.x, p.y - 12);
+                    anchored[n] = 1;
+                    continue;
                 }
-                else
+                const auto color = despawn::ui::arrow_color(frame.despawn_view, item.marker->number);
+                const auto lo = item.live.origin + item.live.mins, hi = item.live.origin + item.live.maxs;
+                const nav::Vec3 corners[8] = {{lo.x, lo.y, lo.z}, {hi.x, lo.y, lo.z}, {hi.x, hi.y, lo.z}, {lo.x, hi.y, lo.z},
+                                              {lo.x, lo.y, hi.z}, {hi.x, lo.y, hi.z}, {hi.x, hi.y, hi.z}, {lo.x, hi.y, hi.z}};
+                constexpr unsigned edges[12][2] = {{0, 1}, {1, 2}, {2, 3}, {3, 0}, {4, 5}, {5, 6},
+                                                   {6, 7}, {7, 4}, {0, 4}, {1, 5}, {2, 6}, {3, 7}};
+                nav::Vec3 relative[8];
+                for (unsigned i = 0; i < 8; ++i)
+                    relative[i] = nav::camera_space(cam, corners[i]);
+                // Black under every edge first, then the colour, so crossing edges keep their colour.
+                ImVec2 from[12], to[12];
+                unsigned shown = 0;
+                for (const auto& e : edges)
                 {
-                    list->AddTriangle(left, right, tip, IM_COL32(0, 0, 0, 255), 3.0f);
-                    list->AddTriangleFilled(left, right, tip, marker_color);
+                    auto a = relative[e[0]], b = relative[e[1]];
+                    if (!nav::clip_segment(cam, a, b)) continue;
+                    from[shown] = screen(nav::project(cam, a), sx, sy);
+                    to[shown] = screen(nav::project(cam, b), sx, sy);
+                    list->AddLine(from[shown], to[shown], black, 3.5f);
+                    ++shown;
+                }
+                for (unsigned i = 0; i < shown; ++i)
+                    list->AddLine(from[i], to[i], color, 1.5f);
+                // The stack sits over the box's highest point on screen while the whole box is in
+                // view, else over the centre of its top face.
+                bool whole = true;
+                float left = 1e9f, right = -1e9f, top = 1e9f;
+                for (const auto& r : relative)
+                {
+                    if (!nav::point_visible(cam, r))
+                    {
+                        whole = false;
+                        break;
+                    }
+                    const auto p = screen(nav::project(cam, r), sx, sy);
+                    left = std::min(left, p.x);
+                    right = std::max(right, p.x);
+                    top = std::min(top, p.y);
+                }
+                if (whole)
+                {
+                    anchors[n] = ImVec2((left + right) * 0.5f, top - 6);
+                    anchored[n] = 1;
+                }
+                else if (const auto r = nav::camera_space(cam, nav::Vec3{(lo.x + hi.x) * 0.5f, (lo.y + hi.y) * 0.5f, hi.z});
+                         nav::point_visible(cam, r))
+                {
+                    const auto p = screen(nav::project(cam, r), sx, sy);
+                    anchors[n] = ImVec2(p.x, p.y - 6);
+                    anchored[n] = 1;
+                }
+            }
+
+            // Pass 2: the stacks, farthest first. Bar and number sizes follow the label size (11.25 at
+            // 1080p): full within 500 units, then smaller with distance, at least 60 % (bar width)
+            // and 75 % (number).
+            const float scale = label_size / 11.25f;
+            for (std::size_t n = 0; n < items.size(); ++n)
+            {
+                if (!anchored[n]) continue;
+                const auto& item = items[n];
+                const auto& marker = *item.marker;
+                const auto& live = item.live;
+                const float x = anchors[n].x, near_share = std::min(500.0f / std::max(item.distance, 1.0f), 1.0f);
+                float base = anchors[n].y;
+                if (settings.health_bars && live.health > 0)
+                {
+                    const float bar_w = std::round(36 * scale * std::max(near_share, 0.6f)),
+                                bar_h = std::round(5 * scale * std::max(near_share, 0.8f));
+                    const int max_health = std::max(live.max_health, live.health);
+                    const float fraction = std::clamp(static_cast<float>(live.health) / static_cast<float>(max_health), 0.0f, 1.0f);
+                    const ImVec2 lo(std::round(x - bar_w * 0.5f), std::round(base - bar_h)), hi(lo.x + bar_w, lo.y + bar_h);
+                    list->AddRectFilled(ImVec2(lo.x - 1, lo.y - 1), ImVec2(hi.x + 1, hi.y + 1), IM_COL32(0, 0, 0, 230));
+                    list->AddRectFilled(lo, hi, IM_COL32(45, 45, 50, 220));
+                    list->AddRectFilled(lo, ImVec2(lo.x + std::max(1.0f, std::round(bar_w * fraction)), hi.y), health_color(fraction));
+                    base = lo.y - 1;
+                    if (settings.health_numbers)
+                    {
+                        // Centred above the bar, larger than the labels and outlined all round (user
+                        // request 2026-11-28: the small number beside the bar was hard to read).
+                        char text[16]{};
+                        std::snprintf(text, sizeof(text), "%d", live.health);
+                        const float size = std::round(label_size * 1.45f * std::max(near_share, 0.75f));
+                        auto* font = fonts::get(size);
+                        const auto extent = font->CalcTextSizeA(size, 1e9f, 0, text);
+                        const ImVec2 at(std::round(x - extent.x * 0.5f), std::round(base - 2 - extent.y));
+                        for (const auto& d : {ImVec2(-1, -1), ImVec2(0, -1), ImVec2(1, -1), ImVec2(-1, 0), ImVec2(1, 0), ImVec2(-1, 1),
+                                              ImVec2(0, 1), ImVec2(1, 1), ImVec2(2, 2)})
+                            list->AddText(font, size, ImVec2(at.x + d.x, at.y + d.y), black, text);
+                        list->AddText(font, size, at, IM_COL32(255, 255, 255, 255), text);
+                        base = at.y;
+                    }
+                    base -= 4;
+                }
+                if (!item.marked) continue;
+                const auto color = despawn::ui::arrow_color(frame.despawn_view, marker.number);
+                if (!item.box)
+                {
+                    // Fixed 12-pixel arrow (16-pixel diamond) with its tip at base. Draw the black
+                    // border first so the coloured interior stays intact.
+                    if (marker.special)
+                    {
+                        const ImVec2 top(x, base - 16), east(x + 8, base - 8), bottom(x, base), west(x - 8, base - 8);
+                        list->AddQuad(top, east, bottom, west, black, 3.0f);
+                        list->AddQuadFilled(top, east, bottom, west, color);
+                    }
+                    else
+                    {
+                        const ImVec2 left(x - 6, base - 12), right(x + 6, base - 12), tip(x, base);
+                        list->AddTriangle(left, right, tip, black, 3.0f);
+                        list->AddTriangleFilled(left, right, tip, color);
+                    }
                 }
                 if (despawn::ui::arrow_eye(frame.despawn_view, marker.number))
                 {
-                    // Center above either marker, including its black outline,
-                    // with clear space above the taller special-enemy diamond.
-                    const ImVec2 eye(p.x, p.y - 40);
-                    list->AddEllipse(eye, ImVec2(8, 5), IM_COL32(0, 0, 0, 255), 0, 24, 4);
+                    // Over the arrow or diamond, outline included, with clear space above the
+                    // taller diamond. Over a box, just above the box or bar.
+                    const ImVec2 eye(x, item.box ? base - 8 : base - 28);
+                    list->AddEllipse(eye, ImVec2(8, 5), black, 0, 24, 4);
                     list->AddEllipse(eye, ImVec2(8, 5), IM_COL32(255, 245, 215, 255), 0, 24, 2);
                     list->AddCircleFilled(eye, 2.5f, IM_COL32(255, 245, 215, 255));
                 }
@@ -1014,7 +1167,7 @@ namespace overlay
             if (world) draw_panzer_world(list, cam, g, panzer_view, label_size, sx, sy);
             if (present_part) draw_panzer_text(list, cam, g, panzer_view, width, height, sx, sy);
         }
-        if (world && settings.wallhack) draw_zombie_markers(list, cam, frame, g, sx, sy);
+        if (world && (settings.wallhack || settings.health_bars)) draw_zombie_markers(list, cam, frame, g, sx, sy, label_size);
         list->PopClipRect();
     }
 } // namespace overlay

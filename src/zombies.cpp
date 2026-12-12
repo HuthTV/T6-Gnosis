@@ -94,7 +94,7 @@ namespace zombies
         return nav::finite(origin);
     }
 
-    bool living_bounds(const Marker& m, nav::Vec3& origin, nav::Vec3& mins, nav::Vec3& maxs)
+    bool living(const Marker& m, Live& out)
     {
         std::array<unsigned char, 0x31C> entity{};
         std::uint32_t root = 0, count = 0, backlink = 0, active = 0;
@@ -105,11 +105,25 @@ namespace zombies
             !read(m.actor + 4, backlink) || backlink != m.entity || !read(m.actor + 0x1BC8, active) || active == 0)
             return false;
         // Same entity bounds fields the player box reads (+0x100 mins, +0x10C maxs).
-        origin = field<nav::Vec3>(entity.data(), 0x134);
-        mins = field<nav::Vec3>(entity.data(), 0x100);
-        maxs = field<nav::Vec3>(entity.data(), 0x10C);
-        return nav::finite(origin) && nav::finite(mins) && nav::finite(maxs) && mins.x < maxs.x && mins.y < maxs.y && mins.z < maxs.z &&
-               maxs.x - mins.x <= 256 && maxs.y - mins.y <= 256 && maxs.z - mins.z <= 256;
+        out.origin = field<nav::Vec3>(entity.data(), 0x134);
+        out.mins = field<nav::Vec3>(entity.data(), 0x100);
+        out.maxs = field<nav::Vec3>(entity.data(), 0x10C);
+        out.bounds = nav::finite(out.mins) && nav::finite(out.maxs) && out.mins.x < out.maxs.x && out.mins.y < out.maxs.y &&
+                     out.mins.z < out.maxs.z && out.maxs.x - out.mins.x <= 256 && out.maxs.y - out.mins.y <= 256 &&
+                     out.maxs.z - out.mins.z <= 256;
+        out.health = field<std::int32_t>(entity.data(), 0x1A8); // above 0 (living_entity)
+        out.max_health = field<std::int32_t>(entity.data(), 0x1AC);
+        return nav::finite(out.origin);
+    }
+
+    bool living_bounds(const Marker& m, nav::Vec3& origin, nav::Vec3& mins, nav::Vec3& maxs)
+    {
+        Live live;
+        if (!living(m, live) || !live.bounds) return false;
+        origin = live.origin;
+        mins = live.mins;
+        maxs = live.maxs;
+        return true;
     }
 
     bool route(const Marker& m, const nav::Graph& g, Route& out, nav::Vec3& origin)
@@ -134,11 +148,16 @@ namespace zombies
         if (!ready) return;
         auto g = nav::graph();
         nav::Camera camera{};
-        if (!g || !nav::read_camera(camera, *g))
+        if (!g)
         {
             clear();
             return;
         }
+        // A camera read that fails once keeps the last snapshot instead of clearing it: clearing
+        // hid every zombie marker until the next update (user footage 2026-11-28: all health bars
+        // gone for two recorded frames while swarmed). Readers drop a snapshot older than 200 ms and
+        // re-check each marker live, so a dead or deleted zombie is never drawn from it.
+        if (!nav::read_camera(camera, *g)) return;
         std::uint32_t root = 0, count = 0, table = 0;
         if (!layout(root, count) || !read(0x2BF2DA4, table) || !table)
         {
@@ -181,22 +200,45 @@ namespace zombies
             marker.number = static_cast<std::uint16_t>(id);
             marker.classname = classname;
             marker.special = special;
+            marker.seen = next->updated;
             nav::Vec3 verify{};
             if (still_living(marker, verify)) next->markers.push_back(marker);
         }
         std::uint32_t verify_root = 0, verify_count = 0;
-        if (!layout(verify_root, verify_count) || verify_root != root || verify_count != count || !nav::read_camera(camera, *g))
+        if (!layout(verify_root, verify_count) || verify_root != root || verify_count != count)
         {
             clear();
             return;
         }
+        if (!nav::read_camera(camera, *g)) return; // keep the last snapshot, as above
         // Despawns: a zombie living last frame whose entity slot is now free, or holds
         // another class, was deleted while alive. A killed zombie keeps its entity, with
         // health 0, through its death animation, so kills are not counted. Read once per
         // game frame, so a despawn is reported at most a frame late.
         static std::vector<Marker> previous;
         static std::shared_ptr<const nav::Graph> previous_map;
-        if (previous_map && spawns::same_map(*previous_map, *g))
+        // Hold: a zombie the scan skipped that it listed within the last 250 ms stays listed while
+        // its live identity check passes (entity in use and alive, same class, actor backlink and
+        // active). User footage 2026-11-28 (Buried round 27, after a horde with many respawns): all
+        // health bars but one gone for 8 recorded frames while those zombies stood in view. Which
+        // scan condition dropped them is not known (one the live check does not repeat: actor in-use
+        // bit, excluded byte +0x1DB, sentient team, class name string).
+        const bool same_map = previous_map && spawns::same_map(*previous_map, *g);
+        if (same_map)
+            for (const auto& old : previous)
+            {
+                if (next->updated - old.seen > 250) continue;
+                bool listed = false;
+                for (const auto& marker : next->markers)
+                    if (marker.actor == old.actor && marker.number == old.number)
+                    {
+                        listed = true;
+                        break;
+                    }
+                nav::Vec3 origin{};
+                if (!listed && still_living(old, origin)) next->markers.push_back(old);
+            }
+        if (same_map)
             for (const auto& old : previous)
             {
                 bool present = false;

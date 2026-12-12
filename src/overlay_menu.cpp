@@ -196,8 +196,8 @@ namespace overlay
                 ImGui::Checkbox("Blue skull aid", &settings.mob_skulls);
                 tip("Blundergat quest skulls (after the Hell's Retriever): each skull's 100-unit catch sphere, green when the predicted throw catches it and cyan while a lightning-hands hit reveals it. The predicted tomahawk arc ends at the game's single check point: the first impact, or 0.55 s after the throw. The last real throw stays drawn for a few seconds. Prediction fitted from standing throws; running throws are approximate.");
                 ImGui::SameLine();
-                ImGui::Checkbox("Shock boxes (Afterlife)", &settings.mob_shock_boxes);
-                tip("In Afterlife: each shock box's bounds and a ring at your height showing where you are within its 256-unit activation range (green when in range).");
+                ImGui::Checkbox("Shock boxes", &settings.mob_shock_boxes);
+                tip("Alive and in Afterlife: for each shock box within 1800 units that is not shocked yet, a ring at box height showing its 256-unit range in which Afterlife hands damage counts, measured from you (the ghost starts where you stand). Door boxes count flat distance, so the ring holds at any height. The others count full 3D distance, so the ring is the widest slice of a sphere and the range shrinks above and below it. Green when you are in range. A ring goes once its box is shocked and comes back if the box resets.");
                 ImGui::Checkbox("Afterlife spawn spots", &settings.mob_afterlife_spawns);
                 tip("Every spot an Afterlife ghost can spawn at. Green: where you would spawn if you went down now (zone rule). Gold: a spot the game locked to you; once a random spot is picked in a group it is reused for the rest of the game. Orange: the free spots one of which would be picked at random (and then locked). Blue: other spots.");
                 if (settings.mob_afterlife_spawns)
@@ -233,6 +233,9 @@ namespace overlay
                 ImGui::SameLine();
                 ImGui::Checkbox("Strafe numbers", &settings.strafe_numbers);
                 tip("Numbers under the strip: angle off the best line, the speed gained in the last jump and takeoff against the best possible, how often the model matched the game, and your frame lengths.");
+                ImGui::SameLine();
+                ImGui::Checkbox("Gain rose", &settings.gain_rose);
+                tip("Speed one move adds in every direction you could move, at your current frame length (FPS). Up is where you look. The faint circle is zero: the curve bulges out in green where a move would gain speed and dents in red where it would lose. The thin gray line is the same without the game cutting each world axis down to whole numbers: where the green is smaller than the gray, that cut eats your gain. Gains after the cut often come in windows narrower than a degree, so each degree shows the best move inside it. High FPS adds less per move, so near a world axis the cut can erase all of it. Ticks on the rim: the map's X and Y axes. Short white line: where you are moving. Yellow mark: where your keys push now. White dot: the direction that gains the most. The line under it: frame length and the com_maxfps values that give it, the best gain per move and per second, and how far your movement is from the nearest world axis. With no key held it shows W.");
                 if (settings.strafe_trainer)
                 {
                     const auto t = movement::trainer();
@@ -247,6 +250,18 @@ namespace overlay
             {
                 ImGui::Checkbox("Wallhack", &settings.wallhack);
                 tip("Arrows above living zombies, through walls; diamonds for special enemies. With the despawn tracker on, arrows are coloured by cleanup category.");
+                ImGui::SameLine();
+                ImGui::BeginDisabled(!settings.wallhack);
+                ImGui::Checkbox("Boxes##wallhack", &settings.wallhack_boxes);
+                ImGui::EndDisabled();
+                tip("Each zombie's collision box (its entity bounds, the same box as Zombie hitboxes) drawn through walls instead of the arrow, coloured like the arrows.");
+                ImGui::Checkbox("Health bars", &settings.health_bars);
+                tip("A bar over each living zombie, through walls: its health against the health the game last set for it. That is the round's zombie health at spawn, or what was left when a zombie removed by the despawn cleanup comes back, so a respawned zombie starts with a full bar.");
+                ImGui::SameLine();
+                ImGui::BeginDisabled(!settings.health_bars);
+                ImGui::Checkbox("HP##health_numbers", &settings.health_numbers);
+                ImGui::EndDisabled();
+                tip("Its health in points above the bar.");
                 despawn::ui::menu(frame.despawn_view, settings.wallhack);
             }
 

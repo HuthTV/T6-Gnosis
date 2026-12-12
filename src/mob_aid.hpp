@@ -9,7 +9,7 @@
 //   GnosisMobSkull( index, origin, absmins, absmaxs, shown_ms_left )          per skull, 20 Hz
 //   GnosisTomahawkAim( start, launch_velocity, stop_time, check, skull, impact ) 20 Hz, tomahawk owned
 //   GnosisTomahawkFlight( throw, point, is_check, skull )                     each frame of a throw
-//   GnosisMobBox( index, origin, absmins, absmaxs, planar )                   per shock box, 1 Hz
+//   GnosisMobBox( index, origin, absmins, absmaxs, planar, shocked )          per shock box, 4 Hz
 //   GnosisMobSpawn( index, origin, group, state )                             per Afterlife spawn spot, 1 Hz
 //   GnosisMobSpawnNext( kind, index, group )                                  4 Hz, where a ghost would spawn now
 // Vanilla rules the drawing shows: a skull is caught when the tomahawk's single check
@@ -56,7 +56,7 @@ namespace mob
     struct Box
     {
         nav::Vec3 origin, mins, maxs;
-        bool planar = false;
+        bool planar = false, shocked = false;
         std::uint64_t updated = 0;
     };
 

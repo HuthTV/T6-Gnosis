@@ -87,7 +87,7 @@ namespace despawn::ui
             ImGui::BeginTooltip();
             ImGui::PushTextWrapPos(ImGui::GetFontSize() * 30);
             ImGui::TextUnformatted(
-                "Zombie counts, the time to the next cleanup check and its result. With the wallhack, arrows are coloured: red nearby (kept), yellow out of range (deleted at the check unless in view; an eye marks one in view), purple exempt, gray unknown.");
+                "Zombie counts, the time to the next cleanup check and its result. With the wallhack, arrows (or boxes) are coloured: red nearby (kept), yellow out of range (deleted at the check unless in view; an eye marks one in view), purple exempt, gray unknown.");
             ImGui::PopTextWrapPos();
             ImGui::EndTooltip();
         }

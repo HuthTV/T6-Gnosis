@@ -43,9 +43,15 @@ namespace overlay
         bool stamina_bar = true, speedometer = true, jump_stats = true;
         // Strafe trainer (prototype 2026-11-25): guide strip under the crosshair and a 0-100 grade per jump.
         bool strafe_trainer = false, strafe_numbers = false;
+        // Gain rose (2026-12-11): the speed one move gains in each wish direction at the current frame length.
+        bool gain_rose = false;
 
         // Zombies. The despawn tracker keeps its own options in despawn::ui::settings.
-        bool wallhack = false;
+        // wallhack_boxes (user request 2026-11-28): the wallhack draws each zombie's entity
+        // bounds (the Zombie hitboxes box) through walls instead of the arrow. health_bars: a bar
+        // over each living zombie, health_numbers adds its health in points.
+        bool wallhack = false, wallhack_boxes = false;
+        bool health_bars = false, health_numbers = true;
 
         // Spawns
         bool spawn_points = false, spawn_labels = false, special_spawns = false, active_spawns_only = false;
@@ -127,7 +133,7 @@ namespace overlay
         int key = 0;
     };
 
-    extern std::array<QuickBinding, 24> quick;
+    extern std::array<QuickBinding, 25> quick;
 
     // T6Gnosis.cfg beside the DLL. load_settings runs on the first frame (it records the
     // defaults for reset_settings), save_settings writes only when something changed.
@@ -205,6 +211,8 @@ namespace overlay
     void draw_movement_hud(float width, float height);
     // Strafe trainer strip under the crosshair (needs the camera for the yaw projection).
     void draw_strafe_trainer(float width, float height, const FrameInfo& frame);
+    // Gain rose beside the strafe trainer strip (camera yaw for the view-relative layout).
+    void draw_gain_rose(float width, float height, const FrameInfo& frame);
 
     // overlay_world.cpp. world: the in-world drawings (NAV, spawns, triggers, aids, zombie
     // markers), since 2026-10-14 normally drawn by the injection under the weapon and HUD.

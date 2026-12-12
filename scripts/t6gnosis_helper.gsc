@@ -1090,9 +1090,12 @@ gnosis_mob_flight_event( grenade, event, state )
         invokebuiltin( "GnosisTomahawkFlight", state.id, point, 1, gnosis_mob_skull_at( point ) );
 }
 
-// Shock boxes, once a second. Afterlife props (afterlife_interact) need the player
+// Shock boxes, 4 times a second. Afterlife props (afterlife_interact) need the player
 // within 256 units in 3D. The afterlife-door boxes (zm_prison alcatraz_afterlife_doors)
 // use distance2d. Door boxes are found through door -> struct -> box once.
+// Shocked: vanilla swaps a shock box to p6_zm_al_shock_box_on when it takes the hit
+// (and back to _off when a resettable one resets). Power station panels keep their
+// model, their unitrigger_stub.is_activated_in_afterlife is the flag instead.
 gnosis_mob_boxes()
 {
     while ( !isdefined( level.struct_class_names ) )
@@ -1139,10 +1142,16 @@ gnosis_mob_boxes()
     {
         for ( i = 0; i < boxes.size && i < GNOSIS_MOB_MAX_BOXES; i++ )
         {
-            if ( isdefined( boxes[i] ) )
-                invokebuiltin( "GnosisMobBox", i, boxes[i].origin, boxes[i] getabsmins(), boxes[i] getabsmaxs(), planar[i] );
+            if ( !isdefined( boxes[i] ) )
+                continue;
+            shocked = 0;
+            if ( isdefined( boxes[i].model ) && boxes[i].model == "p6_zm_al_shock_box_on" )
+                shocked = 1;
+            else if ( isdefined( boxes[i].unitrigger_stub ) && isdefined( boxes[i].unitrigger_stub.is_activated_in_afterlife ) && boxes[i].unitrigger_stub.is_activated_in_afterlife )
+                shocked = 1;
+            invokebuiltin( "GnosisMobBox", i, boxes[i].origin, boxes[i] getabsmins(), boxes[i] getabsmaxs(), planar[i], shocked );
         }
-        wait 1;
+        wait 0.25;
     }
 }
 
