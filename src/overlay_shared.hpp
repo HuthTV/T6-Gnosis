@@ -27,6 +27,7 @@
 #include "robot_aid.hpp"
 #include "tank_aid.hpp"
 #include "panzer_aid.hpp"
+#include "punch_aid.hpp"
 
 namespace overlay
 {
@@ -93,6 +94,11 @@ namespace overlay
         bool panzer_aid = false, panzer_flame = true, panzer_claw = true, panzer_spots = true, panzer_hitboxes = false,
              panzer_locked = false;
         float panzer_range = 1500;
+        // Origins One Inch Punch aid (user request 2026-12-12: runners see punches seemingly not
+        // work): while the player has the punch, a top-down radar of the game's hit check beside the
+        // crosshair and a hit / miss mark on nearby zombies, then each real check frozen for a moment
+        // with what happened to every zombie near it and why the misses missed.
+        bool punch_aid = false;
 
         // Mob of the Dead: blue-skull aid, Afterlife shock boxes and Afterlife ghost spawn spots
         // (with mob_afterlife_only, just the spot or spots used now).
@@ -133,7 +139,7 @@ namespace overlay
         int key = 0;
     };
 
-    extern std::array<QuickBinding, 25> quick;
+    extern std::array<QuickBinding, 26> quick;
 
     // T6Gnosis.cfg beside the DLL. load_settings runs on the first frame (it records the
     // defaults for reset_settings), save_settings writes only when something changed.
@@ -241,6 +247,9 @@ namespace overlay
                            float sx, float sy);
     void draw_panzer_text(ImDrawList* list, const nav::Camera& cam, const nav::Graph& g, const panzer::View& view, float width,
                           float height, float sx, float sy);
+    // Origins One Inch Punch: marks on zombies in the world pass, the radar at Present.
+    void draw_punch_world(ImDrawList* list, const nav::Camera& cam, const punch::View& view, float label_size, float sx, float sy);
+    void draw_punch_radar(ImDrawList* list, const nav::Camera& cam, const punch::View& view, float width, float height);
     void draw_avogadro_text(ImDrawList* list, const nav::Camera& cam, const nav::Graph& g, const avogadro::View& view, float width,
                             float height, float sx, float sy);
 } // namespace overlay

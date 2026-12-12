@@ -190,6 +190,11 @@ namespace overlay
                     }
                 }
             }
+            if (origins && section("One Inch Punch (Origins)"))
+            {
+                ImGui::Checkbox("Punch aid", &settings.punch_aid);
+                tip("The punch is no projectile and no sphere. Each swing runs one check, 0.10-0.15 s after it starts (the game polls the swing, then waits a network frame), with your position and view at that later moment: turning or moving right after the press moves the check. It hits every zombie whose feet are within 100 units of yours (3D, so height counts: jumping or a step can put a zombie out) and within 35 degrees of your view, measured flat from your feet to its feet, so a zombie at your side is missed even when it touches you. Within 64 units (air punch: 90) it takes the full damage, beyond that half: upgraded 11275 / 5637, base 2250 / 1125. Holding the Zombie Shield there is no check at all. Game bug: the angle is not wrapped, so facing within 35 degrees of world yaw 180 (red tick on the radar) loses the part of the cone across it. Radar left of the crosshair, view up, 100 units out: green full damage, yellow half, orange hit but it survives, red missed (hollow: missed by height). After a swing the radar and the zombie marks freeze on the real check for a moment: filled killed, ring damaged, cross unhurt, with the reason under each miss. The thin white line is where you looked when the swing started. Each check also draws its slice on the floor at your feet, traced down to the ground. No cooldown timer, but a gate: after a check the game looks for no new swing until the melee ends plus 0.05 s, so a swing started during the check or the old melee gets no check at all. The list above the radar shows the gate, the current state lit. Solo only.");
+            }
             const bool mob_map = frame.graph && frame.graph->map == "maps/mp/zm_prison.d3dbsp";
             if (mob_map && section("Mob of the Dead"))
             {

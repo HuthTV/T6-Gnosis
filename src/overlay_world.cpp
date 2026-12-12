@@ -1167,6 +1167,13 @@ namespace overlay
             if (world) draw_panzer_world(list, cam, g, panzer_view, label_size, sx, sy);
             if (present_part) draw_panzer_text(list, cam, g, panzer_view, width, height, sx, sy);
         }
+        // Origins One Inch Punch: marks on zombies in the world pass, the radar at Present.
+        if (settings.punch_aid && (world || present_part) && g.map == "maps/mp/zm_tomb.d3dbsp")
+        {
+            const auto punch_view = punch::snapshot();
+            if (world) draw_punch_world(list, cam, punch_view, label_size, sx, sy);
+            if (present_part) draw_punch_radar(list, cam, punch_view, width, height);
+        }
         if (world && (settings.wallhack || settings.health_bars)) draw_zombie_markers(list, cam, frame, g, sx, sy, label_size);
         list->PopClipRect();
     }

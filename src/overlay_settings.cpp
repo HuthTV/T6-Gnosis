@@ -15,7 +15,7 @@ namespace overlay
 {
     Settings settings;
 
-    std::array<QuickBinding, 25> quick{{
+    std::array<QuickBinding, 26> quick{{
         {"Overlay master switch", "key_overlay", &settings.visible},
         {"Stamina bar", "key_stamina_bar", &settings.stamina_bar},
         {"Speedometer", "key_speedometer", &settings.speedometer},
@@ -36,6 +36,7 @@ namespace overlay
         {"Origins fire aid", "key_fire_aid", &settings.fire_aid},
         {"Origins robot steps", "key_robot_steps", &settings.robot_steps},
         {"Origins Panzer aid", "key_panzer_aid", &settings.panzer_aid},
+        {"Origins punch aid", "key_punch_aid", &settings.punch_aid},
         {"Mob blue skull aid", "key_mob_skulls", &settings.mob_skulls},
         {"Mob shock boxes", "key_mob_shock_boxes", &settings.mob_shock_boxes},
         {"Mob Afterlife spawns", "key_mob_afterlife_spawns", &settings.mob_afterlife_spawns},
@@ -92,6 +93,7 @@ namespace overlay
             {"panzer_spots", &settings.panzer_spots},
             {"panzer_hitboxes", &settings.panzer_hitboxes},
             {"panzer_locked", &settings.panzer_locked},
+            {"punch_aid", &settings.punch_aid},
             {"mob_skulls", &settings.mob_skulls},
             {"mob_shock_boxes", &settings.mob_shock_boxes},
             {"mob_afterlife_spawns", &settings.mob_afterlife_spawns},

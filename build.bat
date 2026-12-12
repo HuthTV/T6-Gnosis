@@ -7,10 +7,10 @@ rem Needs Visual Studio (Desktop development with C++) and gsc-tool (see generat
 setlocal
 
 rem Plugin sources (src\), third-party sources and the unit tests (tests\<name>.cpp).
-set "SOURCES=plugin reader overlay overlay_settings overlay_menu overlay_hud overlay_world overlay_aids movement zombies spawns spawns_native despawn despawn_schedule despawn_overlay staff_aid mob_aid grenade_aid robot_aid tank_aid avogadro_aid panzer_aid world_collision collision_gpu frame_trace"
+set "SOURCES=plugin reader overlay overlay_settings overlay_menu overlay_hud overlay_world overlay_aids movement zombies spawns spawns_native despawn despawn_schedule despawn_overlay staff_aid mob_aid grenade_aid robot_aid tank_aid avogadro_aid panzer_aid punch_aid world_collision collision_gpu frame_trace"
 set "MINHOOK=buffer hook trampoline hde/hde32"
 set "IMGUI=imgui imgui_draw imgui_tables imgui_widgets backends/imgui_impl_dx11 backends/imgui_impl_win32"
-set "TESTS=strafe_model_tests projection_tests zombie_tests spawn_tests spawns_native_tests despawn_tests jump_timing_tests playable_area_tests avogadro_tests panzer_tests grenade_tests robot_tests gain_rose_tests"
+set "TESTS=strafe_model_tests projection_tests zombie_tests spawn_tests spawns_native_tests despawn_tests jump_timing_tests playable_area_tests avogadro_tests panzer_tests grenade_tests robot_tests gain_rose_tests punch_tests"
 
 set "T6GNOSIS_VERSION="
 if /i "%~1"=="release" (
@@ -23,7 +23,11 @@ if not defined T6GNOSIS_VS (
     echo Visual Studio Build Tools with Desktop development with C++ is required.
     exit /b 1
 )
-call "%T6GNOSIS_VS%\Common7\Tools\VsDevCmd.bat" -arch=x86 -host_arch=x64 >nul
+rem MSVC 14.52 builds DLLs that Plutonium refuses as "not valid" (2026-12-12, even an empty /MT DLL).
+rem 14.44 and 14.51 load. Use 14.44 when it is installed.
+set "T6GNOSIS_VCVARS="
+if exist "%T6GNOSIS_VS%\VC\Tools\MSVC\14.44.*" set "T6GNOSIS_VCVARS=-vcvars_ver=14.44"
+call "%T6GNOSIS_VS%\Common7\Tools\VsDevCmd.bat" -arch=x86 -host_arch=x64 %T6GNOSIS_VCVARS% >nul
 if errorlevel 1 exit /b 1
 pushd "%~dp0"
 if exist build rmdir /s /q build

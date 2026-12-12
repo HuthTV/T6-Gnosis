@@ -1781,4 +1781,372 @@ namespace overlay
             plate(panzer::describe(*nearest, panzer_distance(*nearest, now), panzer::fresh(nearest->parts_updated, now, panzer::live_ms)),
                   false, ImVec2());
     }
+
+    // ---- Origins One Inch Punch (punch_aid.hpp) ----
+
+    namespace
+    {
+        struct PunchTarget
+        {
+            nav::Vec3 origin;
+            int health = 0;
+        };
+
+        // Living zombies near the player right now, with their health (zombies reader, live reads).
+        std::vector<PunchTarget> punch_targets(nav::Vec3 player)
+        {
+            std::vector<PunchTarget> out;
+            const auto snap = zombies::snapshot();
+            if (!snap) return out;
+            for (const auto& marker : snap->markers)
+            {
+                zombies::Live live;
+                if (!zombies::living(marker, live)) continue;
+                const float dx = live.origin.x - player.x, dy = live.origin.y - player.y;
+                if (dx * dx + dy * dy > punch::report_radius * punch::report_radius) continue;
+                out.push_back({live.origin, live.health});
+            }
+            return out;
+        }
+
+        // Live verdict colours: green full damage, yellow half, orange hit but it survives, red missed.
+        ImU32 punch_color(const punch::Check& c, int element, int health, int alpha)
+        {
+            if (!punch::hit(c.result)) return IM_COL32(235, 75, 65, alpha);
+            const bool full = c.result == punch::Result::full;
+            if (health > 0 && punch::damage(element, full) < health) return IM_COL32(255, 150, 40, alpha);
+            return full ? IM_COL32(70, 225, 110, alpha) : IM_COL32(240, 215, 60, alpha);
+        }
+
+        // Why a reported zombie missed (or a contradiction with the model), for its label.
+        void punch_reason(const punch::Check& c, int outcome, nav::Vec3 player, nav::Vec3 zombie, char* out, std::size_t size)
+        {
+            out[0] = 0;
+            switch (c.result)
+            {
+                case punch::Result::out_of_range:
+                    std::snprintf(out, size, "%.0f u away", c.distance);
+                    break;
+                case punch::Result::height:
+                    std::snprintf(out, size, "height %+.0f u", zombie.z - player.z);
+                    break;
+                case punch::Result::out_of_angle:
+                    std::snprintf(out, size, "%.0f deg off", std::abs(c.off));
+                    break;
+                case punch::Result::seam:
+                    std::snprintf(out, size, "yaw seam bug");
+                    break;
+                default:
+                    if (outcome == punch::unhurt) std::snprintf(out, size, "in cone, no damage?");
+                    else if (outcome == punch::damaged) std::snprintf(out, size, "survived");
+                    break;
+            }
+        }
+    } // namespace
+
+    namespace
+    {
+        // The checked slice drawn through its traced floor points (punch::Event::floor), so it lies on
+        // the ground: green to the full-damage arc, yellow out to 100, red where the yaw seam drops it.
+        void punch_floor(ImDrawList* list, const nav::Camera& cam, const punch::Event& e, float sx, float sy, float fade)
+        {
+            constexpr int n = punch::floor_steps;
+            auto pt = [&](int i) { return e.floor[static_cast<std::size_t>(i)]; };
+            auto point = [&](nav::Vec3 w, ImVec2& out) {
+                const auto c = nav::camera_space(cam, w);
+                if (c.z < 1) return false;
+                out = screen(nav::project(cam, c), sx, sy);
+                return true;
+            };
+            auto segment = [&](nav::Vec3 a, nav::Vec3 b, ImU32 color, float thickness) {
+                auto p = nav::camera_space(cam, a), q = nav::camera_space(cam, b);
+                if (nav::clip_segment(cam, p, q))
+                    list->AddLine(screen(nav::project(cam, p), sx, sy), screen(nav::project(cam, q), sx, sy), color, thickness);
+            };
+            const auto alpha = [&](int base) { return static_cast<int>(base * fade); };
+            float gap_from = 0, gap_to = 0;
+            const bool gap = punch::seam_gap(e.yaw, gap_from, gap_to);
+
+            const ImDrawListFlags flags = list->Flags;
+            list->Flags &= ~ImDrawListFlags_AntiAliasedFill;
+            ImVec2 c0;
+            const bool center = point(e.origin, c0);
+            for (int i = 0; i + 1 < n; ++i)
+            {
+                const float mid = (punch::floor_offset(i) + punch::floor_offset(i + 1)) * 0.5f;
+                const bool lost = gap && mid > gap_from && mid < gap_to;
+                const ImU32 inner = lost ? IM_COL32(170, 30, 30, alpha(90)) : IM_COL32(70, 225, 110, alpha(70));
+                const ImU32 outer = lost ? IM_COL32(170, 30, 30, alpha(70)) : IM_COL32(240, 215, 60, alpha(55));
+                ImVec2 f0, f1, r0, r1;
+                const bool fv = point(pt(i), f0) && point(pt(i + 1), f1);
+                const bool rv = point(pt(n + i), r0) && point(pt(n + i + 1), r1);
+                if (center && fv) list->AddTriangleFilled(c0, f0, f1, inner);
+                if (fv && rv) list->AddQuadFilled(f0, r0, r1, f1, outer);
+            }
+            list->Flags = flags;
+
+            const ImU32 edge = IM_COL32(240, 240, 240, alpha(210));
+            for (int side : {0, n - 1})
+            {
+                segment(e.origin, pt(side), edge, 2.0f);
+                segment(pt(side), pt(n + side), edge, 2.0f);
+            }
+            for (int i = 0; i + 1 < n; ++i)
+            {
+                segment(pt(i), pt(i + 1), IM_COL32(70, 225, 110, alpha(230)), 2.0f);
+                segment(pt(n + i), pt(n + i + 1), edge, 2.0f);
+            }
+        }
+    } // namespace
+
+    void draw_punch_world(ImDrawList* list, const nav::Camera& cam, const punch::View& view, float label_size, float sx, float sy)
+    {
+        const auto now = GetTickCount64();
+        auto mark_at = [&](nav::Vec3 feet, ImVec2& p) {
+            const auto at = nav::camera_space(cam, feet + nav::Vec3{0, 0, 40});
+            if (!nav::point_visible(cam, at)) return false;
+            p = screen(nav::project(cam, at), sx, sy);
+            return true;
+        };
+        auto text = [&](ImVec2 at, ImU32 color, const char* t) {
+            const auto extent = fonts::get(label_size)->CalcTextSizeA(label_size, 10000, 0, t);
+            const ImVec2 left(at.x - extent.x * 0.5f, at.y);
+            list->AddText(fonts::get(label_size), label_size, ImVec2(left.x + 1, left.y + 1), IM_COL32(0, 0, 0, 200), t);
+            list->AddText(fonts::get(label_size), label_size, left, color, t);
+        };
+
+        if (punch::event_fresh(view, now))
+        {
+            // The real check, frozen: filled killed, ring damaged, cross unhurt, reason under misses.
+            const auto& e = view.event;
+            if (e.shield) return;
+            const float fade = 1.0f - static_cast<float>(now - e.at) / static_cast<float>(punch::event_ms);
+            const int alpha = static_cast<int>(70 + 185 * fade);
+            punch_floor(list, cam, e, sx, sy, 0.35f + 0.65f * fade);
+            for (int i = 0; i < e.count; ++i)
+            {
+                const auto& z = e.zombies[static_cast<std::size_t>(i)];
+                if (z.outcome < 0) continue;
+                ImVec2 p;
+                if (!mark_at(z.origin, p)) continue;
+                const auto c = punch::check(e.origin, e.yaw, z.origin, e.element);
+                const float r = 7;
+                if (z.outcome == punch::killed)
+                {
+                    list->AddCircleFilled(p, r + 1.5f, IM_COL32(0, 0, 0, alpha));
+                    list->AddCircleFilled(p, r, IM_COL32(70, 225, 110, alpha));
+                }
+                else if (z.outcome == punch::damaged)
+                {
+                    list->AddCircle(p, r, IM_COL32(0, 0, 0, alpha), 0, 4.5f);
+                    list->AddCircle(p, r, IM_COL32(240, 215, 60, alpha), 0, 2.5f);
+                }
+                else
+                {
+                    for (int pass = 0; pass < 2; ++pass)
+                    {
+                        const ImU32 color = pass ? IM_COL32(235, 75, 65, alpha) : IM_COL32(0, 0, 0, alpha);
+                        const float w = pass ? 2.5f : 4.5f;
+                        list->AddLine(ImVec2(p.x - r, p.y - r), ImVec2(p.x + r, p.y + r), color, w);
+                        list->AddLine(ImVec2(p.x - r, p.y + r), ImVec2(p.x + r, p.y - r), color, w);
+                    }
+                }
+                char reason[48];
+                punch_reason(c, z.outcome, e.origin, z.origin, reason, sizeof(reason));
+                if (reason[0]) text(ImVec2(p.x, p.y + r + 3), IM_COL32(255, 235, 225, alpha), reason);
+            }
+            return;
+        }
+
+        if (!punch::has_punch(view, now)) return;
+        triggers::PlayerBox player;
+        if (!triggers::player_box(player)) return;
+        const float yaw = punch::vanilla_yaw(cam.forward.x, cam.forward.y);
+        for (const auto& t : punch_targets(player.origin))
+        {
+            ImVec2 p;
+            if (!mark_at(t.origin, p)) continue;
+            const auto c = punch::check(player.origin, yaw, t.origin, view.element);
+            const ImU32 color = punch_color(c, view.element, t.health, 230);
+            list->AddCircleFilled(p, 6.5f, IM_COL32(0, 0, 0, 200));
+            if (c.result == punch::Result::height)
+                list->AddCircle(p, 4.5f, color, 0, 2.5f);
+            else
+                list->AddCircleFilled(p, 5, color);
+        }
+    }
+
+    void draw_punch_radar(ImDrawList* list, const nav::Camera& cam, const punch::View& view, float width, float height)
+    {
+        const auto now = GetTickCount64();
+        const bool frozen = punch::event_fresh(view, now);
+        if (!frozen && !punch::has_punch(view, now)) return;
+        const auto& e = view.event;
+
+        nav::Vec3 origin;
+        float yaw = 0;
+        int element = view.element;
+        if (frozen)
+        {
+            origin = e.origin;
+            yaw = e.yaw;
+            element = e.element;
+        }
+        else
+        {
+            triggers::PlayerBox player;
+            if (!triggers::player_box(player)) return;
+            origin = player.origin;
+            yaw = punch::vanilla_yaw(cam.forward.x, cam.forward.y);
+        }
+
+        const float scale = height / 1080.0f;
+        // Left of the crosshair, mirroring the gain rose on the right.
+        const ImVec2 center(width * 0.5f - 360.0f * scale, height * 0.5f + 60.0f * scale);
+        const float k = 0.75f * scale; // pixels per unit
+        const float rim = punch::report_radius * k;
+        // Screen point at offset `off` degrees from the punch yaw (positive = left) and `r` units out.
+        auto at = [&](float off, float r) {
+            const float a = off / 57.2957795f;
+            return ImVec2(center.x - r * k * std::sin(a), center.y - r * k * std::cos(a));
+        };
+        auto world_at = [&](nav::Vec3 p) {
+            const float dx = p.x - origin.x, dy = p.y - origin.y;
+            const float off = punch::wrap(punch::vanilla_yaw(dx, dy) - yaw);
+            return at(off, std::min(std::sqrt(dx * dx + dy * dy), punch::report_radius));
+        };
+
+        list->AddCircleFilled(center, rim + 4 * scale, IM_COL32(20, 20, 20, 110), 64);
+
+        // The cone: full damage near, half damage out to 100. Sector slices, plain fills (see the gain rose).
+        const float full = punch::full_radius_for(element);
+        float gap_from = 0, gap_to = 0;
+        const bool gap = punch::seam_gap(yaw, gap_from, gap_to);
+        const ImDrawListFlags flags = list->Flags;
+        list->Flags &= ~ImDrawListFlags_AntiAliasedFill;
+        constexpr int slices = 28;
+        for (int i = 0; i < slices; ++i)
+        {
+            const float a0 = -punch::half_angle + 2 * punch::half_angle * i / slices;
+            const float a1 = -punch::half_angle + 2 * punch::half_angle * (i + 1) / slices;
+            const float mid = (a0 + a1) * 0.5f;
+            const bool lost = gap && mid > gap_from && mid < gap_to;
+            const ImU32 inner = lost ? IM_COL32(150, 30, 30, 120) : IM_COL32(70, 225, 110, 70);
+            const ImU32 outer = lost ? IM_COL32(150, 30, 30, 90) : IM_COL32(240, 215, 60, 55);
+            list->AddTriangleFilled(center, at(a0, full), at(a1, full), inner);
+            list->AddQuadFilled(at(a0, full), at(a0, punch::candidate_radius), at(a1, punch::candidate_radius), at(a1, full), outer);
+        }
+        list->Flags = flags;
+        const ImU32 edge = IM_COL32(230, 230, 230, 170);
+        list->AddLine(center, at(-punch::half_angle, punch::candidate_radius), edge, 1.5f * scale);
+        list->AddLine(center, at(punch::half_angle, punch::candidate_radius), edge, 1.5f * scale);
+        list->AddCircle(center, punch::candidate_radius * k, IM_COL32(230, 230, 230, 110), 64, 1.0f * scale);
+        list->AddCircle(center, full * k, IM_COL32(230, 230, 230, 60), 64, 1.0f * scale);
+        // The yaw seam (world yaw 180): a red tick on the rim wherever it lies.
+        const float seam = punch::wrap(180 - yaw);
+        list->AddLine(at(seam, punch::report_radius - 12), at(seam, punch::report_radius + 4), IM_COL32(235, 75, 65, 230), 3.0f * scale);
+
+        // Where the view was when the swing started.
+        if (frozen && !e.shield)
+            list->AddLine(center, at(punch::wrap(e.press_yaw - yaw), punch::candidate_radius), IM_COL32(255, 255, 255, 220),
+                          1.5f * scale);
+        list->AddTriangleFilled(ImVec2(center.x, center.y - 6 * scale), ImVec2(center.x - 4 * scale, center.y + 4 * scale),
+                                ImVec2(center.x + 4 * scale, center.y + 4 * scale), IM_COL32(255, 255, 255, 240));
+
+        const float dot = 4.5f * scale;
+        int killed = 0, damaged = 0, missed = 0, angle = 0, seam_misses = 0, range = 0;
+        if (frozen)
+        {
+            for (int i = 0; i < e.count; ++i)
+            {
+                const auto& z = e.zombies[static_cast<std::size_t>(i)];
+                if (z.outcome < 0) continue;
+                const auto p = world_at(z.origin);
+                const auto c = punch::check(e.origin, e.yaw, z.origin, e.element);
+                if (z.outcome == punch::killed)
+                {
+                    ++killed;
+                    list->AddCircleFilled(p, dot, IM_COL32(70, 225, 110, 255));
+                }
+                else if (z.outcome == punch::damaged)
+                {
+                    ++damaged;
+                    list->AddCircle(p, dot, IM_COL32(240, 215, 60, 255), 0, 2.0f * scale);
+                }
+                else
+                {
+                    if (c.result == punch::Result::out_of_range) continue; // farther than the check reaches, not a miss
+                    ++missed;
+                    if (c.result == punch::Result::seam) ++seam_misses;
+                    else if (c.result == punch::Result::out_of_angle) ++angle;
+                    else if (c.result == punch::Result::height) ++range;
+                    const float r = dot;
+                    list->AddLine(ImVec2(p.x - r, p.y - r), ImVec2(p.x + r, p.y + r), IM_COL32(235, 75, 65, 255), 2.0f * scale);
+                    list->AddLine(ImVec2(p.x - r, p.y + r), ImVec2(p.x + r, p.y - r), IM_COL32(235, 75, 65, 255), 2.0f * scale);
+                }
+            }
+        }
+        else
+        {
+            for (const auto& t : punch_targets(origin))
+            {
+                const auto c = punch::check(origin, yaw, t.origin, element);
+                const auto p = world_at(t.origin);
+                const ImU32 color = punch_color(c, element, t.health, 255);
+                if (c.result == punch::Result::height)
+                    list->AddCircle(p, dot, color, 0, 2.0f * scale);
+                else
+                    list->AddCircleFilled(p, dot, color);
+            }
+        }
+
+        // The swing gate above it, a fixed list so nothing jumps: the current state lit, the rest dim.
+        if (punch::has_punch(view, now))
+        {
+            struct Line
+            {
+                int gate;
+                const char* text;
+                ImU32 color;
+            };
+            const Line lines[] = {
+                {punch::gate_ready, "Ready: the next swing gets a check", IM_COL32(70, 225, 110, 255)},
+                {punch::gate_checking, "Checking: a swing now gets none", IM_COL32(240, 215, 60, 255)},
+                {punch::gate_locked, "Locked until the melee ends: a swing now gets none", IM_COL32(235, 75, 65, 255)},
+                {punch::gate_settling, "Re-arming (0.05 s)", IM_COL32(240, 215, 60, 255)},
+            };
+            const float size = 16.0f * scale;
+            const float step = size + 3 * scale;
+            const float left = center.x - rim;
+            float y = center.y - rim - 12 * scale - step * 4;
+            for (const auto& l : lines)
+            {
+                const bool lit = view.gate == l.gate;
+                list->AddText(fonts::get(size), size, ImVec2(left + scale, y + scale), IM_COL32(0, 0, 0, lit ? 200 : 60), l.text);
+                list->AddText(fonts::get(size), size, ImVec2(left, y), lit ? l.color : IM_COL32(200, 200, 200, 70), l.text);
+                y += step;
+            }
+        }
+
+        // One line under it after a swing.
+        if (!frozen) return;
+        char line[160]{};
+        if (e.shield)
+            std::snprintf(line, sizeof(line), "Shield held: no punch check");
+        else
+        {
+            const float turned = std::abs(punch::wrap(e.yaw - e.press_yaw));
+            int n = std::snprintf(line, sizeof(line), "%d killed, %d damaged, %d missed", killed, damaged, missed);
+            if (missed && n > 0 && n < static_cast<int>(sizeof(line)))
+                n += std::snprintf(line + n, sizeof(line) - n, " (%d angle, %d height, %d seam)", angle, range, seam_misses);
+            if (turned >= 3 && n > 0 && n < static_cast<int>(sizeof(line)))
+                std::snprintf(line + n, sizeof(line) - n, ", view turned %.0f deg before the check", turned);
+        }
+        const float size = 17.0f * scale;
+        const auto extent = fonts::get(size)->CalcTextSizeA(size, 10000, 0, line);
+        const float x = std::max(8 * scale, std::min(center.x - extent.x * 0.5f, width - 8 * scale - extent.x));
+        const ImVec2 text_at(x, center.y + rim + 12 * scale);
+        list->AddText(fonts::get(size), size, ImVec2(text_at.x + scale, text_at.y + scale), IM_COL32(0, 0, 0, 200), line);
+        list->AddText(fonts::get(size), size, text_at, IM_COL32(225, 230, 235, 255), line);
+    }
 } // namespace overlay

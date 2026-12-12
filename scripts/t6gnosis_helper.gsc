@@ -69,6 +69,22 @@
 // Origins Panzer aid: flag bits shared with src/panzer_aid.hpp (panzer::Flag), vanilla
 // numbers from _zm_ai_mechz*.gsc (constants there, mirrored in panzer_aid.hpp).
 #define GNOSIS_PZ_MAX 4
+// Origins One Inch Punch aid: elements shared with src/punch_aid.hpp (punch::Element), the
+// report radius and zombie cap with punch::report_radius and punch::max_zombies.
+#define GNOSIS_PUNCH_BASE 1
+#define GNOSIS_PUNCH_UPGRADED 2
+#define GNOSIS_PUNCH_AIR 3
+#define GNOSIS_PUNCH_FIRE 4
+#define GNOSIS_PUNCH_ICE 5
+#define GNOSIS_PUNCH_LIGHTNING 6
+#define GNOSIS_PUNCH_REPORT 160
+#define GNOSIS_PUNCH_MAX_ZOMBIES 24
+#define GNOSIS_PUNCH_FLOOR_STEPS 13
+#define GNOSIS_GATE_READY 0
+#define GNOSIS_GATE_CHECKING 1
+#define GNOSIS_GATE_LOCKED 2
+#define GNOSIS_GATE_SETTLING 3
+#define GNOSIS_GATE_SHIELD 4
 #define GNOSIS_PZ_HELMET 1
 #define GNOSIS_PZ_CAP 2
 #define GNOSIS_PZ_CORE 4
@@ -126,6 +142,7 @@ gnosis_start()
     level thread gnosis_tank_aid();
     level thread gnosis_avogadro_aid();
     level thread gnosis_panzer_aid();
+    level thread gnosis_punch_aid();
     level thread gnosis_throw_aid();
 }
 
@@ -739,6 +756,169 @@ gnosis_tank_aid()
         }
         wait 0.05;
     }
+}
+
+// Origins One Inch Punch (_zm_weap_one_inch_punch monitor_melee_swipe). Read-only: field reads.
+// Vanilla polls ismeleeing every frame, then waits one network frame and runs its one hit check
+// with the player's origin and view at that moment. This loop polls the same way and waits the
+// same network frame, so its check falls on the same server frame and sees the same positions.
+// It publishes the check (origin, view yaw from vanilla's own get2dyaw, the yaw at the press),
+// then, one frame later, every zombie that was near it with what happened to it: health at the
+// press compared with its health now. A held Zombie Shield skips vanilla's check (reported once
+// per swing). The punch state is published every frame (0 = no punch).
+gnosis_punch_aid()
+{
+    if ( !builtinfunctionexists( "GnosisPunch" ) )
+        return;
+    while ( !isdefined( level.script ) )
+        wait 0.05;
+    if ( level.script != "zm_tomb" )
+        return;
+    level.gnosis_punch_gate = GNOSIS_GATE_READY;
+    level thread gnosis_punch_gate_watch();
+    while ( true )
+    {
+        level.gnosis_punch_gate = GNOSIS_GATE_READY;
+        players = getplayers();
+        if ( players.size != 1 )
+        {
+            wait 0.5;
+            continue;
+        }
+        player = players[0];
+        element = player gnosis_punch_element();
+        if ( element == 0 || !player ismeleeing() )
+        {
+            wait 0.05;
+            continue;
+        }
+        press_yaw = maps\mp\_utility::get2dyaw( ( 0, 0, 0 ), anglestoforward( player getplayerangles() ) );
+        if ( isdefined( level.riotshield_name ) && player getcurrentweapon() == level.riotshield_name )
+        {
+            // Vanilla waits 0.1 s and polls again while the shield bash lasts, never checking.
+            invokebuiltin( "GnosisPunch", player.origin, press_yaw, press_yaw, element, 1 );
+            level.gnosis_punch_gate = GNOSIS_GATE_SHIELD;
+            while ( player ismeleeing() && player getcurrentweapon() == level.riotshield_name )
+                wait 0.1;
+            continue;
+        }
+        zombies = getaispeciesarray( level.zombie_team, "all" );
+        for ( i = 0; i < zombies.size; i++ )
+        {
+            if ( isdefined( zombies[i] ) && isalive( zombies[i] ) )
+                zombies[i].gnosis_punch_health = zombies[i].health;
+        }
+        level.gnosis_punch_gate = GNOSIS_GATE_CHECKING;
+        maps\mp\zombies\_zm_utility::wait_network_frame();
+        if ( !isdefined( player ) )
+            return;
+        origin = player.origin;
+        yaw = maps\mp\_utility::get2dyaw( ( 0, 0, 0 ), anglestoforward( player getplayerangles() ) );
+        element = player gnosis_punch_element();
+        near = [];
+        spots = [];
+        healths = [];
+        zombies = getaispeciesarray( level.zombie_team, "all" );
+        foreach ( zombie in zombies )
+        {
+            if ( near.size >= GNOSIS_PUNCH_MAX_ZOMBIES )
+                break;
+            if ( !isdefined( zombie ) || !isalive( zombie ) || !isdefined( zombie.gnosis_punch_health ) )
+                continue;
+            if ( distance2dsquared( origin, zombie.origin ) > GNOSIS_PUNCH_REPORT * GNOSIS_PUNCH_REPORT || abs( zombie.origin[2] - origin[2] ) > 200 )
+                continue;
+            near[near.size] = zombie;
+            spots[spots.size] = zombie.origin;
+            healths[healths.size] = zombie.gnosis_punch_health;
+        }
+        invokebuiltin( "GnosisPunch", origin, yaw, press_yaw, element, 0 );
+        gnosis_punch_floor( origin, yaw, element );
+        level.gnosis_punch_gate = GNOSIS_GATE_LOCKED;
+        wait 0.05;
+        for ( i = 0; i < near.size; i++ )
+        {
+            outcome = 0;
+            if ( !isdefined( near[i] ) || !isalive( near[i] ) )
+                outcome = 2;
+            else if ( near[i].health < healths[i] )
+                outcome = 1;
+            invokebuiltin( "GnosisPunchZombie", i, spots[i], outcome );
+        }
+        // Vanilla's tail: wait for the swing to end, then one more frame (the wait above counts).
+        if ( !isdefined( player ) )
+            return;
+        while ( player ismeleeing() )
+            wait 0.05;
+        level.gnosis_punch_gate = GNOSIS_GATE_SETTLING;
+        wait 0.05;
+    }
+}
+
+// Floor under the checked slice: each point of the full-damage arc and the 100 arc traced down to
+// the ground, so the overlay draws the outline on the real floor. Characters are not hit.
+gnosis_punch_floor( origin, yaw, element )
+{
+    full = 64;
+    if ( element == GNOSIS_PUNCH_AIR )
+        full = 90.5;
+    for ( i = 0; i < GNOSIS_PUNCH_FLOOR_STEPS; i++ )
+    {
+        a = yaw - 35 + 70.0 * i / ( GNOSIS_PUNCH_FLOOR_STEPS - 1 );
+        dir = ( cos( a ), sin( a ), 0 );
+        invokebuiltin( "GnosisPunchFloor", i, gnosis_punch_ground( origin + dir * full, origin ) );
+        invokebuiltin( "GnosisPunchFloor", GNOSIS_PUNCH_FLOOR_STEPS + i, gnosis_punch_ground( origin + dir * 100, origin ) );
+    }
+}
+
+gnosis_punch_ground( spot, origin )
+{
+    trace = bullettrace( spot + ( 0, 0, 40 ), spot - ( 0, 0, 80 ), 0, undefined );
+    if ( trace["fraction"] < 1 )
+        return trace["position"];
+    return ( spot[0], spot[1], origin[2] );
+}
+
+// Publishes the element and the swing gate each frame. Vanilla checks once per melee: from the
+// check until the melee ends plus 0.05 s it looks for no new swing, so a melee started while the
+// check runs or the old melee lasts gets no damage check.
+gnosis_punch_gate_watch()
+{
+    while ( true )
+    {
+        players = getplayers();
+        if ( players.size != 1 )
+        {
+            wait 0.5;
+            continue;
+        }
+        player = players[0];
+        invokebuiltin( "GnosisPunchState", player gnosis_punch_element(), level.gnosis_punch_gate );
+        wait 0.05;
+    }
+}
+
+// Punch element as vanilla's check uses it: b_punch_upgraded and str_punch_element. 0 until the
+// punch thread is running (one_inch_punch_flag_has_been_init, set by one_inch_punch_melee_attack).
+gnosis_punch_element()
+{
+    if ( !( isdefined( self.one_inch_punch_flag_has_been_init ) && self.one_inch_punch_flag_has_been_init ) )
+        return 0;
+    if ( !( isdefined( self.b_punch_upgraded ) && self.b_punch_upgraded ) )
+        return GNOSIS_PUNCH_BASE;
+    if ( !isdefined( self.str_punch_element ) )
+        return GNOSIS_PUNCH_UPGRADED;
+    switch ( self.str_punch_element )
+    {
+        case "air":
+            return GNOSIS_PUNCH_AIR;
+        case "fire":
+            return GNOSIS_PUNCH_FIRE;
+        case "ice":
+            return GNOSIS_PUNCH_ICE;
+        case "lightning":
+            return GNOSIS_PUNCH_LIGHTNING;
+    }
+    return GNOSIS_PUNCH_UPGRADED;
 }
 
 // Origins giant robot footsteps (zm_tomb_giant_robot). Read-only: field reads and listeners.
